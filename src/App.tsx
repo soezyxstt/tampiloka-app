@@ -3,6 +3,7 @@ import { Building2, ExternalLink, LogOut, Smartphone } from "lucide-react";
 import {
   clearAppSession,
   fetchAppWorkspaces,
+  handleOAuthCallbackUrl,
   loadLastActiveSelection,
   saveLastActiveSelection,
   signInEmailDirect,
@@ -46,6 +47,19 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("code") && params.has("state")) {
+      void handleOAuthCallbackUrl(window.location.href)
+        .then(() => {
+          window.history.replaceState({}, "", "/");
+          return load();
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : "OAuth callback gagal");
+          setLoading(false);
+        });
+      return;
+    }
     void load();
   }, [load]);
 
@@ -198,6 +212,7 @@ export function App() {
         {activeWs && activeSvc ? (
           <ServiceWorkspaceHost
             organizationName={activeWs.organization.name}
+            outletSlug={activeWs.outlets[0]?.slug ?? "utama"}
             outletName={activeWs.outlets[0]?.name ?? "Outlet Utama"}
             serviceType={activeSvc.serviceType}
             serviceLabel={activeSvc.label}
