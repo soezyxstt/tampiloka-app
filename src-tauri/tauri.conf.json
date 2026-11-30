@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Tampiloka",
+  "version": "0.1.0",
+  "identifier": "site.tampiloka.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:5175",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Tampiloka",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 640
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' https://auth.tampiloka.site https://*.tampiloka.site; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
+    }
+  }
+}

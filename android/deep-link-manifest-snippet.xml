@@ -1,0 +1,7 @@
+<!-- Add inside <activity android:name=".MainActivity"> in android/app/src/main/AndroidManifest.xml after running `npx cap add android` -->
+<intent-filter>
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="tampiloka" android:host="auth" android:pathPrefix="/callback" />
+</intent-filter>
