@@ -47,20 +47,47 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.has("code") && params.has("state")) {
-      void handleOAuthCallbackUrl(window.location.href)
-        .then(() => {
+    async function init() {
+      // 1. Web OAuth callback via query params
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("code") && params.has("state")) {
+        try {
+          await handleOAuthCallbackUrl(window.location.href);
           window.history.replaceState({}, "", "/");
-          return load();
-        })
-        .catch((err) => {
+        } catch (err) {
           setError(err instanceof Error ? err.message : "OAuth callback gagal");
           setLoading(false);
-        });
-      return;
+          return;
+        }
+      }
+
+      // 2. Cold-start native deep link (Tauri CLI args / Capacitor launch URL)
+      const g = globalThis as unknown as {
+        __TAURI_INTERNALS__?: { invoke<T>(cmd: string): Promise<T> };
+        Capacitor?: { Plugins?: { App?: { getLaunchUrl?: () => Promise<{ url?: string }> } } };
+      };
+      try {
+        let deepLink: string | null = null;
+        if (g.__TAURI_INTERNALS__) {
+          deepLink = await g.__TAURI_INTERNALS__.invoke<string | null>(
+            "tampiloka_consume_pending_deep_link",
+          );
+        } else if (g.Capacitor?.Plugins?.App?.getLaunchUrl) {
+          const launch = await g.Capacitor.Plugins.App.getLaunchUrl();
+          deepLink = launch?.url ?? null;
+        }
+        if (deepLink && deepLink.startsWith("tampiloka://auth/callback")) {
+          await handleOAuthCallbackUrl(deepLink);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Deep link callback gagal");
+        setLoading(false);
+        return;
+      }
+
+      await load();
     }
-    void load();
+    void init();
   }, [load]);
 
   async function handleEmailLogin(e: FormEvent) {
@@ -212,8 +239,10 @@ export function App() {
         {activeWs && activeSvc ? (
           <ServiceWorkspaceHost
             organizationName={activeWs.organization.name}
+            outletId={activeWs.outlets[0]?.id}
             outletSlug={activeWs.outlets[0]?.slug ?? "utama"}
             outletName={activeWs.outlets[0]?.name ?? "Outlet Utama"}
+            serviceInstanceId={activeSvc.id}
             serviceType={activeSvc.serviceType}
             serviceLabel={activeSvc.label}
             apiBaseUrl={activeSvc.baseUrl}

@@ -171,10 +171,22 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@tampiloka/contracts': file:../tampiloka-core/packages/contracts
+
 importers:
 
   .:
     dependencies:
+      '@tampiloka/auth-sdk':
+        specifier: file:../tampiloka-core/packages/auth-sdk
+        version: file:../tampiloka-core/packages/auth-sdk
+      '@tampiloka/cafe-workspace':
+        specifier: file:../tampiloka-cafe/packages/workspace-ui
+        version: file:../tampiloka-cafe/packages/workspace-ui(react@19.3.1)
+      '@tampiloka/contracts':
+        specifier: file:../tampiloka-core/packages/contracts
+        version: file:../tampiloka-core/packages/contracts
       lucide-react:
         specifier: ^0.511.0
         version: 0.511.0(react@19.3.1)
@@ -706,6 +718,17 @@ packages:
     peerDependencies:
       vite: ^5.2.0 || ^6 || ^7 || ^8
 
+  '@tampiloka/auth-sdk@file:../tampiloka-core/packages/auth-sdk':
+    resolution: {directory: ../tampiloka-core/packages/auth-sdk, type: directory}
+
+  '@tampiloka/cafe-workspace@file:../tampiloka-cafe/packages/workspace-ui':
+    resolution: {directory: ../tampiloka-cafe/packages/workspace-ui, type: directory}
+    peerDependencies:
+      react: ^18.0.0 || ^19.0.0
+
+  '@tampiloka/contracts@file:../tampiloka-core/packages/contracts':
+    resolution: {directory: ../tampiloka-core/packages/contracts, type: directory}
+
   '@types/babel__core@7.20.5':
     resolution: {integrity: sha512-qoQprZvz5wQFJwMDqeseRXWv3rqMvhgpbXFfVyWhbx9X47POIA6i/+dXefEmZKoAgOaTdaIgNSMqMIU61yRyzA==}
 
@@ -872,6 +895,9 @@ packages:
   jiti@2.7.0:
     resolution: {integrity: sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==}
     hasBin: true
+
+  jose@6.2.18:
+    resolution: {integrity: sha512-doV4thUwgkrycJH4yLeqwTGIIZphHl+pk7CPReuMIhYhncmgzdko85MaCG4YQFTxqMFr1/oEH32tZuKKovcDEg==}
 
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
@@ -1171,6 +1197,9 @@ packages:
 
   yallist@3.1.1:
     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
+
+  zod@3.25.76:
+    resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
 
 snapshots:
 
@@ -1531,6 +1560,19 @@ snapshots:
       tailwindcss: 4.3.5
       vite: 6.4.6(jiti@2.7.0)(lightningcss@1.33.0)
 
+  '@tampiloka/auth-sdk@file:../tampiloka-core/packages/auth-sdk':
+    dependencies:
+      '@tampiloka/contracts': file:../tampiloka-core/packages/contracts
+      jose: 6.2.18
+
+  '@tampiloka/cafe-workspace@file:../tampiloka-cafe/packages/workspace-ui(react@19.3.1)':
+    dependencies:
+      react: 19.3.1
+
+  '@tampiloka/contracts@file:../tampiloka-core/packages/contracts':
+    dependencies:
+      zod: 3.25.76
+
   '@types/babel__core@7.20.5':
     dependencies:
       '@babel/parser': 7.29.15
@@ -1719,6 +1761,8 @@ snapshots:
   graceful-fs@4.2.12: {}
 
   jiti@2.7.0: {}
+
+  jose@6.2.18: {}
 
   js-tokens@4.0.0: {}
 
@@ -1978,3 +2022,5 @@ snapshots:
       stackback: 0.0.2
 
   yallist@3.1.1: {}
+
+  zod@3.25.76: {}

@@ -3,6 +3,7 @@ import {
   clearAppSession,
   getValidAccessToken,
   handleOAuthCallbackUrl,
+  isTrustedServiceOrigin,
   startPkceSystemBrowserLogin,
 } from "./auth";
 import {
@@ -136,5 +137,12 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
         { identityBaseUrl: "https://auth.tampiloka.site" },
       ),
     ).rejects.toThrow("OAUTH_STATE_MISMATCH");
+  });
+
+  it("blocks untrusted service origins from receiving Bearer tokens", () => {
+    expect(isTrustedServiceOrigin("https://gulapadi.tampiloka.site")).toBe(true);
+    expect(isTrustedServiceOrigin("http://127.0.0.1:3000")).toBe(true);
+    expect(isTrustedServiceOrigin("https://evil.attacker.example")).toBe(false);
+    expect(isTrustedServiceOrigin("http://gulapadi.tampiloka.site")).toBe(false);
   });
 });

@@ -1,22 +1,15 @@
+import {
+  buildAuthorizeUrl,
+  exchangeAuthorizationCode,
+  generateCodeChallenge,
+  generateCodeVerifier,
+  generateOAuthState,
+} from "@tampiloka/auth-sdk";
+import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
 import { nativeBridge } from "./bridge";
 
-export interface AppWorkspaceEntry {
-  organization: { id: string; slug: string; name: string };
-  outlets: Array<{ id: string; slug: string; name: string }>;
-  services: Array<{
-    id: string;
-    serviceType: string;
-    label: string;
-    baseUrl: string;
-  }>;
-  primaryRole: string;
-}
-
-export interface AppWorkspaceContext {
-  user: { id: string; email: string; name: string };
-  workspaces: AppWorkspaceEntry[];
-  pendingInvitationCount?: number;
-}
+export type AppWorkspaceEntry = WorkspaceEntry;
+export type AppWorkspaceContext = WorkspaceContext;
 
 export interface StoredTokenBundle {
   accessToken: string;
@@ -54,10 +47,34 @@ export function getOAuthRedirectUri(): string {
   return "tampiloka://auth/callback";
 }
 
-function base64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+/**
+ * Prevents Bearer tokens from ever being sent to untrusted third-party origins.
+ */
+export function isTrustedServiceOrigin(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol === "https:" && parsed.hostname.endsWith(".tampiloka.site")) {
+    return true;
+  }
+  if (
+    (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+  ) {
+    return true;
+  }
+
+  const extra = (
+    (import.meta.env?.VITE_TRUSTED_SERVICE_ORIGINS as string | undefined) ?? ""
+  )
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return extra.includes(parsed.origin);
 }
 
 export async function startPkceSystemBrowserLogin(options?: {
@@ -65,46 +82,25 @@ export async function startPkceSystemBrowserLogin(options?: {
   clientId?: string;
   redirectUri?: string;
 }): Promise<{ authorizeUrl: string; state: string }> {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  const verifier = base64Url(bytes);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(verifier),
-  );
-  const challenge = base64Url(new Uint8Array(digest));
-  const state = base64Url(crypto.getRandomValues(new Uint8Array(24)));
+  const verifier = generateCodeVerifier();
+  const challenge = await generateCodeChallenge(verifier);
+  const state = generateOAuthState();
 
   await nativeBridge.setSecret(PKCE_VERIFIER_KEY, verifier);
   await nativeBridge.setSecret(OAUTH_STATE_KEY, state);
 
-  const authUrl = new URL(
-    "/api/auth/oauth2/authorize",
-    options?.identityBaseUrl ?? getIdentityBaseUrl(),
-  );
-  authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("client_id", options?.clientId ?? getOAuthClientId());
-  authUrl.searchParams.set(
-    "redirect_uri",
-    options?.redirectUri ?? getOAuthRedirectUri(),
-  );
-  authUrl.searchParams.set(
-    "scope",
-    "openid profile email offline_access tampiloka:workspaces",
-  );
-  authUrl.searchParams.set("code_challenge", challenge);
-  authUrl.searchParams.set("code_challenge_method", "S256");
-  authUrl.searchParams.set("state", state);
+  const authorizeUrl = buildAuthorizeUrl({
+    identityBaseUrl: options?.identityBaseUrl ?? getIdentityBaseUrl(),
+    clientId: options?.clientId ?? getOAuthClientId(),
+    redirectUri: options?.redirectUri ?? getOAuthRedirectUri(),
+    codeChallenge: challenge,
+    state,
+  });
 
-  await nativeBridge.openAuthBrowser(authUrl.toString());
-  return { authorizeUrl: authUrl.toString(), state };
+  await nativeBridge.openAuthBrowser(authorizeUrl);
+  return { authorizeUrl, state };
 }
 
-/**
- * Handles the OAuth 2.1 redirect callback (both `tampiloka://auth/callback?...` and web `/auth/callback?...`).
- * Strictly validates `state` against stored state, consumes one-time PKCE verifier,
- * exchanges authorization code for tokens, and persists them in secure storage.
- */
 export async function handleOAuthCallbackUrl(
   callbackUrl: string,
   options?: {
@@ -126,7 +122,6 @@ export async function handleOAuthCallbackUrl(
   const expectedState = await nativeBridge.getSecret(OAUTH_STATE_KEY);
   const verifier = await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
 
-  // Consume one-time PKCE artifacts immediately to prevent replay
   await nativeBridge.removeSecret(OAUTH_STATE_KEY);
   await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
 
@@ -137,34 +132,15 @@ export async function handleOAuthCallbackUrl(
     throw new Error("OAUTH_MISSING_CODE_OR_VERIFIER");
   }
 
-  const fetchFn = options?.fetchImpl ?? fetch;
-  const tokenUrl = new URL(
-    "/api/auth/oauth2/token",
-    options?.identityBaseUrl ?? getIdentityBaseUrl(),
-  );
-  const body = new URLSearchParams({
-    grant_type: "authorization_code",
-    client_id: options?.clientId ?? getOAuthClientId(),
+  const json = await exchangeAuthorizationCode({
+    identityBaseUrl: options?.identityBaseUrl ?? getIdentityBaseUrl(),
+    clientId: options?.clientId ?? getOAuthClientId(),
     code,
-    redirect_uri: options?.redirectUri ?? getOAuthRedirectUri(),
-    code_verifier: verifier,
+    redirectUri: options?.redirectUri ?? getOAuthRedirectUri(),
+    codeVerifier: verifier,
+    fetchImpl: options?.fetchImpl,
   });
 
-  const res = await fetchFn(tokenUrl.toString(), {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
-  });
-
-  if (!res.ok) {
-    throw new Error(`OAUTH_TOKEN_EXCHANGE_FAILED (${res.status})`);
-  }
-
-  const json = (await res.json()) as {
-    access_token: string;
-    refresh_token?: string;
-    expires_in?: number;
-  };
   if (!json.access_token) {
     throw new Error("OAUTH_INVALID_TOKEN_RESPONSE");
   }
@@ -188,10 +164,6 @@ async function readTokenBundle(): Promise<StoredTokenBundle | null> {
   }
 }
 
-/**
- * Returns a valid access token, automatically refreshing via `refresh_token` if expired
- * or expiring within 60 seconds. Clears stored tokens if refresh fails.
- */
 export async function getValidAccessToken(options?: {
   identityBaseUrl?: string;
   clientId?: string;
@@ -246,6 +218,18 @@ export async function getValidAccessToken(options?: {
   return rotated.accessToken;
 }
 
+/**
+ * Returns a Bearer token ONLY when `serviceUrl` passes `isTrustedServiceOrigin`.
+ */
+export async function getAccessTokenForService(
+  serviceUrl: string,
+): Promise<string | null> {
+  if (!isTrustedServiceOrigin(serviceUrl)) {
+    throw new Error(`UNTRUSTED_SERVICE_ORIGIN: ${serviceUrl}`);
+  }
+  return getValidAccessToken();
+}
+
 export async function signInEmailDirect(
   email: string,
   password: string,
@@ -273,19 +257,6 @@ export async function fetchAppWorkspaces(): Promise<AppWorkspaceContext | null> 
   if (res.status === 401) return null;
   if (!res.ok) throw new Error(`Gagal memuat workspace (${res.status})`);
   return (await res.json()) as AppWorkspaceContext;
-}
-
-export async function acceptAppInvitation(token: string): Promise<void> {
-  const accessToken = await getValidAccessToken();
-  const headers: Record<string, string> = {};
-  if (accessToken) headers.authorization = `Bearer ${accessToken}`;
-  const res = await fetch(
-    `${getIdentityBaseUrl()}/v1/invitations/${encodeURIComponent(token)}/accept`,
-    { method: "POST", headers, credentials: "include" },
-  );
-  if (!res.ok) {
-    throw new Error("Token undangan tidak valid atau kedaluwarsa.");
-  }
 }
 
 export async function clearAppSession(options?: {

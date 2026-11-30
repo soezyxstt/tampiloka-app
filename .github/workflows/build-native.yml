@@ -1,0 +1,114 @@
+name: Build Universal App (Web, Android APK, Windows Installer)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  web-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          path: tampiloka-core
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          path: tampiloka-cafe
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build shared workspace packages
+        run: |
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+      - name: Test & build tampiloka-app
+        working-directory: tampiloka-app
+        run: |
+          pnpm install
+          pnpm test
+          pnpm typecheck
+          pnpm build
+
+  android-apk:
+    needs: web-verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          path: tampiloka-core
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          path: tampiloka-cafe
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build shared packages and web bundle
+        run: |
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+          cd ../tampiloka-app && pnpm install && pnpm build
+      - name: Build Capacitor Android debug APK
+        working-directory: tampiloka-app
+        run: |
+          pnpm add -D @capacitor/cli @capacitor/core @capacitor/android
+          npx cap add android
+          npx cap sync android
+          cd android && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tampiloka-android-debug-apk
+          path: tampiloka-app/android/app/build/outputs/apk/debug/*.apk
+
+  windows-desktop:
+    needs: web-verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          path: tampiloka-core
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          path: tampiloka-cafe
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build shared packages and frontend
+        shell: bash
+        run: |
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+          cd ../tampiloka-app && pnpm install && pnpm build
+      - name: Build Tauri Windows binary
+        working-directory: tampiloka-app/src-tauri
+        run: cargo build --release
