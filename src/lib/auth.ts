@@ -107,6 +107,7 @@ export async function startPkceSystemBrowserLogin(options?: {
   clientId?: string;
   redirectUri?: string;
 }): Promise<{ authorizeUrl: string; state: string }> {
+  if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
   const verifier = generateCodeVerifier();
   const challenge = await generateCodeChallenge(verifier);
   const state = generateOAuthState();
@@ -146,6 +147,7 @@ export async function handleOAuthCallbackUrl(
     fetchImpl?: typeof fetch;
   },
 ): Promise<StoredTokenBundle> {
+  if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
   const redirectUri = options?.redirectUri ?? getOAuthRedirectUri();
   if (!isOAuthCallbackUrl(callbackUrl, redirectUri)) {
     throw new Error("OAUTH_UNEXPECTED_CALLBACK");
@@ -176,6 +178,7 @@ export async function handleOAuthCallbackUrl(
     throw new Error("OAUTH_MISSING_CODE_OR_VERIFIER");
   }
 
+  const fetchFn = options?.fetchImpl ?? fetch;
   const json = await exchangeAuthorizationCode({
     identityBaseUrl,
     resource,
@@ -183,7 +186,7 @@ export async function handleOAuthCallbackUrl(
     code,
     redirectUri,
     codeVerifier: verifier,
-    fetchImpl: options?.fetchImpl,
+    fetchImpl: (input, init) => fetchFn(input, { ...init, credentials: "omit" }),
   });
 
   if (!json.access_token) {
@@ -223,11 +226,12 @@ export class LocalSessionRemovalError extends Error {
 
 let refreshInFlight: Promise<string | null> | null = null;
 let signOutInFlight: Promise<void> | null = null;
+let pendingLocalRevocation: StoredTokenBundle | null = null;
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
-  if (signOutInFlight) return null;
+  if (signOutInFlight || pendingLocalRevocation) return null;
   const bundle = await readTokenBundle();
-  if (!bundle || signOutInFlight) return null;
+  if (!bundle || signOutInFlight || pendingLocalRevocation) return null;
 
   const skewMs = 60_000;
   if (bundle.expiresAtMs - skewMs > Date.now()) {
@@ -258,6 +262,7 @@ async function refreshAccessToken(refreshToken: string, options?: TokenRequestOp
 
   const res = await fetchFn(tokenUrl.toString(), {
     method: "POST",
+    credentials: "omit",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString(),
   });
@@ -320,18 +325,22 @@ async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
   await refreshInFlight?.catch(() => undefined);
   let bundle: StoredTokenBundle | null;
   try {
-    bundle = await readTokenBundle();
+    bundle = pendingLocalRevocation ?? await readTokenBundle();
+    // Android may update the in-memory preferences before reporting a failed disk commit.
+    pendingLocalRevocation = bundle;
     await clearPendingPkce();
     await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
   } catch {
     throw new LocalSessionRemovalError();
   }
+  pendingLocalRevocation = null;
 
   const baseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   const requests: Promise<Response>[] = [];
   if (bundle) {
     requests.push(fetchFn(`${baseUrl}/api/auth/oauth2/revoke`, {
       method: "POST",
+      credentials: "omit",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         client_id: options?.clientId ?? getOAuthClientId(),

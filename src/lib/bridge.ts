@@ -25,7 +25,7 @@ function getRuntimeGlobal() {
   };
 }
 
-export async function readNativeOAuthCallbacks(): Promise<string[]> {
+async function readNativeOAuthCallbacks(): Promise<string[]> {
   const g = getRuntimeGlobal();
   if (detectAppPlatform() === "tauri") {
     return await g.__TAURI__?.deepLink?.getCurrent() ?? [];
@@ -35,7 +35,7 @@ export async function readNativeOAuthCallbacks(): Promise<string[]> {
   return launch?.url ? [launch.url] : [];
 }
 
-export async function subscribeToNativeOAuthCallbacks(
+async function subscribeToNativeOAuthCallbacks(
   callback: (url: string) => void,
 ): Promise<() => void | Promise<void>> {
   const g = getRuntimeGlobal();
@@ -47,6 +47,45 @@ export async function subscribeToNativeOAuthCallbacks(
     return () => listener.remove();
   }
   throw new Error("OAUTH_NATIVE_CALLBACK_UNAVAILABLE");
+}
+
+export function isNativeOAuthRetryUrl(url: string): boolean {
+  return url === "tampiloka://auth/start";
+}
+
+export function watchNativeOAuthLinks(receive: (url: string) => void, readLaunchUrl: boolean) {
+  let stopped = false;
+  let initializing = readLaunchUrl;
+  let unsubscribe: (() => void | Promise<void>) | undefined;
+  const receivedDuringLaunch = new Set<string>();
+  const ready = (async () => {
+    unsubscribe = await subscribeToNativeOAuthCallbacks((url) => {
+      if (stopped) return;
+      if (initializing) receivedDuringLaunch.add(url);
+      receive(url);
+    });
+    if (stopped) {
+      await unsubscribe();
+      return;
+    }
+    if (initializing) {
+      const launchUrls = await readNativeOAuthCallbacks();
+      if (!stopped) {
+        for (const url of new Set(launchUrls)) {
+          if (!receivedDuringLaunch.has(url)) receive(url);
+        }
+      }
+      initializing = false;
+      receivedDuringLaunch.clear();
+    }
+  })();
+  return {
+    ready,
+    stop() {
+      stopped = true;
+      if (unsubscribe) void Promise.resolve().then(unsubscribe).catch(() => undefined);
+    },
+  };
 }
 
 async function capacitorSecureStorage() {
