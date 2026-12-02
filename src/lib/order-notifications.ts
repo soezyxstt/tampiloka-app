@@ -114,7 +114,7 @@ export async function registerMobileOrders(
   return registration;
 }
 
-export async function unregisterMobileOrders(): Promise<void> {
+export async function unregisterMobileOrders(deregister?: (installationId: string) => Promise<void>): Promise<void> {
   if (!await canUseMobilePush()) return;
   await registration?.catch(() => undefined);
   await activeMobileListener?.();
@@ -127,7 +127,7 @@ export async function unregisterMobileOrders(): Promise<void> {
   const { PushNotifications: Push } = await import("@capacitor/push-notifications");
   await nativeBridge.removeSecret(enabledKey);
   const results = await Promise.allSettled([
-    id ? identityRequest(`/v1/native/devices/${encodeURIComponent(id)}`, { method: "DELETE", signal: AbortSignal.timeout(5_000) }) : null,
+    id ? deregister ? deregister(id) : identityRequest(`/v1/native/devices/${encodeURIComponent(id)}`, { method: "DELETE", signal: AbortSignal.timeout(5_000) }) : null,
     Push.unregister(),
   ]);
   if (results[0].status === "fulfilled") await nativeBridge.removeSecret(installationKey);

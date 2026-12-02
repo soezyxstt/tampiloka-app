@@ -12,8 +12,8 @@ import {
 import {
   detectAppPlatform,
   dismissNativeAuthBrowser,
-  readNativeOAuthCallbacks,
-  subscribeToNativeOAuthCallbacks,
+  isNativeOAuthRetryUrl,
+  watchNativeOAuthLinks,
 } from "./lib/bridge";
 import { unregisterMobileOrders } from "./lib/order-notifications";
 import { SignedInWorkspace } from "./components/SignedInWorkspace";
@@ -28,6 +28,7 @@ export function App() {
   const [locked, setLocked] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const initialized = useRef(false);
+  const loginAttempt = useRef<Promise<void> | null>(null);
   const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
 
   const load = useCallback(async () => {
@@ -43,16 +44,22 @@ export function App() {
     }
   }, []);
 
-  const startLogin = useCallback(async () => {
-    setError(null);
-    setStarting(true);
-    try {
-      await startPkceSystemBrowserLogin();
-    } catch {
-      setError("Proses masuk tidak dapat dimulai. Coba lagi.");
-    } finally {
-      setStarting(false);
-    }
+  const startLogin = useCallback((retryInNativeBrowser = false) => {
+    if (loginAttempt.current) return loginAttempt.current;
+    loginAttempt.current = (async () => {
+      setError(null);
+      setStarting(true);
+      try {
+        if (retryInNativeBrowser) await dismissNativeAuthBrowser().catch(() => undefined);
+        await startPkceSystemBrowserLogin();
+      } catch {
+        setError("Proses masuk tidak dapat dimulai. Coba lagi.");
+      } finally {
+        setStarting(false);
+        loginAttempt.current = null;
+      }
+    })();
+    return loginAttempt.current;
   }, []);
 
   const receiveCallback = useCallback((url: string) => {
@@ -95,39 +102,34 @@ export function App() {
     }
 
     let cancelled = false;
-    let unsubscribe: (() => void | Promise<void>) | undefined;
     const redirectUri = getOAuthRedirectUri();
-    async function listenForNativeCallbacks() {
-      try {
-        unsubscribe = await subscribeToNativeOAuthCallbacks((url) => {
-          if (!cancelled && isOAuthCallbackUrl(url, redirectUri)) {
-            void receiveCallback(url);
-          }
-        });
-        if (cancelled) {
-          await unsubscribe();
-          return;
-        }
-        const urls = await readNativeOAuthCallbacks();
-        if (cancelled || initialized.current) return;
-        initialized.current = true;
-        const url = urls.find((value) => isOAuthCallbackUrl(value, redirectUri));
-        if (url) await receiveCallback(url);
-        else if (callback.current) await callback.current.done;
-        else if (await lockOptedInSession()) {
-          setLocked(true);
-          setLoading(false);
-        } else await load();
-      } catch {
-        if (cancelled) return;
-        setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");
+    let receivedLaunchLink = false;
+    const listener = watchNativeOAuthLinks((url) => {
+      if (isNativeOAuthRetryUrl(url)) {
+        receivedLaunchLink = true;
         setLoading(false);
+        void startLogin(true);
+      } else if (isOAuthCallbackUrl(url, redirectUri)) {
+        receivedLaunchLink = true;
+        void receiveCallback(url);
       }
-    }
-    void listenForNativeCallbacks();
+    }, !initialized.current);
+    void listener.ready.then(async () => {
+      if (cancelled || initialized.current) return;
+      initialized.current = true;
+      if (receivedLaunchLink || callback.current || loginAttempt.current) return;
+      if (await lockOptedInSession()) {
+        setLocked(true);
+        setLoading(false);
+      } else if (!cancelled && !callback.current && !loginAttempt.current) await load();
+    }).catch(() => {
+      if (cancelled) return;
+      setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");
+      setLoading(false);
+    });
     return () => {
       cancelled = true;
-      if (unsubscribe) void unsubscribe();
+      listener.stop();
     };
   }, [load, platform, receiveCallback, startLogin]);
 
@@ -135,8 +137,10 @@ export function App() {
     setError(null);
     setSigningOut(true);
     try {
-      const push = await unregisterMobileOrders().then(() => true, () => false);
-      await clearAppSession();
+      let push = true;
+      await clearAppSession({ onDisconnectDevice: async deregister => {
+        push = await unregisterMobileOrders(deregister).then(() => true, () => false);
+      } });
       if (!push) setError("Sesi ditutup. Penghentian notifikasi perangkat belum dapat dikonfirmasi.");
     } catch (failure) {
       if (failure instanceof LocalSessionRemovalError) {

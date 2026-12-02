@@ -99,6 +99,7 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const body = new URLSearchParams(String(init?.body ?? ""));
+      expect(init?.credentials).toBe("omit");
       if (url.endsWith("/api/auth/oauth2/token") && body.get("grant_type") === "authorization_code") {
         expect(body.get("resource")).toBe("https://auth.tampiloka.site");
         return new Response(
@@ -236,26 +237,29 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     expect(fallback.setItem).not.toHaveBeenCalled();
   });
 
-  it("reports a local sign-out failure and permits a retry without losing the refresh token", async () => {
+  it("retains revocation data when Android removes the in-memory value but its disk commit fails", async () => {
     const { bridge, store } = createMemoryBridge();
     setNativeBridgeAdapter(bridge);
     const key = "tampiloka.app.tokenBundle";
     store.set(key, JSON.stringify({ accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAtMs: 1 }));
     const removeSecret = bridge.removeSecret;
     bridge.removeSecret = async (name) => {
-      if (name === key) throw new Error("Unable to remove encrypted credential");
       await removeSecret(name);
+      if (name === key) throw new Error("Unable to remove encrypted credential");
     };
-    const fetchImpl = vi.fn(async () => new Response(null, { status: 200 }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
 
     await expect(clearAppSession({ fetchImpl })).rejects.toBeInstanceOf(LocalSessionRemovalError);
-    expect(store.has(key)).toBe(true);
+    expect(store.has(key)).toBe(false);
     expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(startPkceSystemBrowserLogin()).rejects.toBeInstanceOf(LocalSessionRemovalError);
 
     bridge.removeSecret = removeSecret;
     await clearAppSession({ fetchImpl });
     expect(store.has(key)).toBe(false);
     expect(fetchImpl).toHaveBeenCalledOnce();
+    const requestBody = new URLSearchParams(String(fetchImpl.mock.calls[0]?.[1]?.body ?? ""));
+    expect(requestBody.get("token")).toBe("fixture-refresh");
   });
 
   it("blocks untrusted service origins from receiving Bearer tokens", () => {
