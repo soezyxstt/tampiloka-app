@@ -8,6 +8,7 @@ const enabledKey = "tampiloka.app.pushOwner";
 const installationKey = "tampiloka.app.pushInstallation";
 let registration: Promise<void> | null = null;
 let activeMobileListener: (() => Promise<void>) | null = null;
+let rotatingToken: Promise<void> | null = null;
 
 export async function canUseMobilePush() {
   return detectAppPlatform() === "capacitor" && import.meta.env.VITE_NATIVE_PUSH_ENABLED === "true";
@@ -68,24 +69,46 @@ export async function registerMobileOrders(
     }
     if (permission !== "granted") throw new Error("Izinkan notifikasi di pengaturan perangkat.");
     if (signal.aborted) return;
+    await activeMobileListener?.();
+    await rotatingToken?.catch(() => undefined);
+    activeMobileListener = null;
     const token = await pushTokenRegistration(Push);
     if (signal.aborted) return;
     const installationId = (await nativeBridge.getSecret(installationKey)) ?? crypto.randomUUID();
     await nativeBridge.setSecret(installationKey, installationId);
-    const response = await identityRequest("/v1/native/devices", {
-      method: "POST", signal, headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...scope, installationId, provider: os === "ios" ? "apns" : "fcm", token }),
-    });
-    const result = await response.json();
-    if (response.status !== 201 || result.registered !== true) {
-      throw new Error("Pendaftaran notifikasi belum dapat dikonfirmasi.");
+
+    async function publishToken(value: string) {
+      if (signal.aborted) return;
+      const response = await identityRequest("/v1/native/devices", {
+        method: "POST", signal, headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...scope, installationId, provider: os === "ios" ? "apns" : "fcm", token: value }),
+      });
+      const result = await response.json();
+      if (response.status !== 201 || result.registered !== true) {
+        throw new Error("Pendaftaran notifikasi belum dapat dikonfirmasi.");
+      }
     }
+
+    await publishToken(token);
     await nativeBridge.setSecret(enabledKey, userId);
-    await activeMobileListener?.();
-    const listener = await Push.addListener("pushNotificationReceived", notice => {
+    const received = await Push.addListener("pushNotificationReceived", notice => {
       if (notice.data?.type === "order.accepted") void pulse("order").catch(() => undefined);
     });
-    activeMobileListener = () => listener.remove();
+    let previousToken = token;
+    try {
+      const refreshed = await Push.addListener("registration", ({ value }) => {
+        if (signal.aborted || value === previousToken) return;
+        rotatingToken = (rotatingToken ?? Promise.resolve()).catch(() => undefined)
+          .then(() => publishToken(value)).then(() => { previousToken = value; });
+        void rotatingToken.catch(() => undefined);
+      });
+      activeMobileListener = async () => {
+        await Promise.allSettled([received.remove(), refreshed.remove()]);
+      };
+    } catch (error) {
+      await received.remove().catch(() => undefined);
+      throw error;
+    }
   };
   registration = operation().finally(() => { registration = null; });
   return registration;
@@ -94,6 +117,10 @@ export async function registerMobileOrders(
 export async function unregisterMobileOrders(): Promise<void> {
   if (!await canUseMobilePush()) return;
   await registration?.catch(() => undefined);
+  await activeMobileListener?.();
+  activeMobileListener = null;
+  await rotatingToken?.catch(() => undefined);
+  rotatingToken = null;
   const id = await nativeBridge.getSecret(installationKey);
   const enabled = await nativeBridge.getSecret(enabledKey);
   if (!enabled && !id) return;
@@ -102,11 +129,9 @@ export async function unregisterMobileOrders(): Promise<void> {
   const results = await Promise.allSettled([
     id ? identityRequest(`/v1/native/devices/${encodeURIComponent(id)}`, { method: "DELETE", signal: AbortSignal.timeout(5_000) }) : null,
     Push.unregister(),
-    activeMobileListener?.(),
   ]);
-  activeMobileListener = null;
   if (results[0].status === "fulfilled") await nativeBridge.removeSecret(installationKey);
-  if (results[0].status === "rejected" && results[1].status === "rejected") {
+  if (results[0].status === "rejected" || results[1].status === "rejected") {
     throw new Error("Penghentian notifikasi belum dapat dikonfirmasi.");
   }
 }
