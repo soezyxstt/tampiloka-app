@@ -25,6 +25,12 @@ function getRuntimeGlobal() {
   };
 }
 
+export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const tauri = getRuntimeGlobal().__TAURI_INTERNALS__;
+  if (!tauri) return Promise.reject(new Error("Fitur desktop tidak tersedia."));
+  return tauri.invoke<T>(command, args);
+}
+
 export async function readNativeOAuthCallbacks(): Promise<string[]> {
   const g = getRuntimeGlobal();
   if (detectAppPlatform() === "tauri") {

@@ -7,6 +7,7 @@ import {
 } from "@tampiloka/auth-sdk";
 import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
 import { nativeBridge } from "./bridge";
+import { isDeviceSessionLocked } from "./device";
 
 export type AppWorkspaceEntry = WorkspaceEntry;
 export type AppWorkspaceContext = WorkspaceContext;
@@ -83,6 +84,7 @@ export function isTrustedServiceOrigin(rawUrl: string): boolean {
     return false;
   }
 
+  if (parsed.username || parsed.password || parsed.hash || parsed.search) return false;
   if (parsed.protocol === "https:" && parsed.hostname.endsWith(".tampiloka.site")) {
     return true;
   }
@@ -99,7 +101,7 @@ export function isTrustedServiceOrigin(rawUrl: string): boolean {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  return extra.includes(parsed.origin);
+  return parsed.protocol === "https:" && extra.includes(parsed.origin);
 }
 
 export async function startPkceSystemBrowserLogin(options?: {
@@ -225,9 +227,9 @@ let refreshInFlight: Promise<string | null> | null = null;
 let signOutInFlight: Promise<void> | null = null;
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
-  if (signOutInFlight) return null;
+  if (signOutInFlight || isDeviceSessionLocked()) return null;
   const bundle = await readTokenBundle();
-  if (!bundle || signOutInFlight) return null;
+  if (!bundle || signOutInFlight || isDeviceSessionLocked()) return null;
 
   const skewMs = 60_000;
   if (bundle.expiresAtMs - skewMs > Date.now()) {

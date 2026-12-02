@@ -10,7 +10,7 @@ const config = {
   ios: { path: "native/ios" },
   plugins: {
     PushNotifications: {
-      presentationOptions: ["badge", "sound", "alert"],
+      presentationOptions: ["badge", "sound", "banner", "list"],
     },
   },
 };
