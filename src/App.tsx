@@ -8,6 +8,7 @@ import {
   isOAuthCallbackUrl,
   LocalSessionRemovalError,
   loadLastActiveSelection,
+  restartPkceFromNativeLink,
   saveLastActiveSelection,
   startPkceSystemBrowserLogin,
   type AppWorkspaceContext,
@@ -63,8 +64,8 @@ export function App() {
       setError(null);
       setStarting(true);
       try {
-        if (retryInNativeBrowser) await dismissNativeAuthBrowser().catch(() => undefined);
-        await startPkceSystemBrowserLogin();
+        if (retryInNativeBrowser) await restartPkceFromNativeLink();
+        else await startPkceSystemBrowserLogin();
       } catch {
         setError("Proses masuk tidak dapat dimulai. Coba lagi.");
       } finally {
@@ -136,7 +137,7 @@ export function App() {
     const listener = watchNativeOAuthLinks((url) => {
       if (isNativeOAuthRetryUrl(url)) {
         receivedLaunchLink = true;
-        setLoading(false);
+        if (!initialized.current && !callback.current) setLoading(false);
         void startLogin(true);
       } else if (isOAuthCallbackUrl(url, redirectUri)) {
         receivedLaunchLink = true;

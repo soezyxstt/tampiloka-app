@@ -1,8 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isNativeOAuthRetryUrl, watchNativeOAuthLinks } from "./bridge";
+import { restartPkceFromNativeLink } from "./auth";
+import {
+  isNativeOAuthRetryUrl,
+  resetNativeBridgeAdapter,
+  setNativeBridgeAdapter,
+  watchNativeOAuthLinks,
+} from "./bridge";
 
-const appPlugin = vi.hoisted(() => ({ addListener: vi.fn(), getLaunchUrl: vi.fn() }));
+const { appPlugin, browserPlugin } = vi.hoisted(() => ({
+  appPlugin: { addListener: vi.fn(), getLaunchUrl: vi.fn() },
+  browserPlugin: { close: vi.fn() },
+}));
 vi.mock("@capacitor/app", () => ({ App: appPlugin }));
+vi.mock("@capacitor/browser", () => ({ Browser: browserPlugin }));
 
 const retryUrl = "tampiloka://auth/start";
 const callbackUrl = "tampiloka://auth/callback?code=fixture&state=fixture";
@@ -19,6 +29,7 @@ describe("native OAuth link delivery", () => {
   });
 
   afterEach(() => {
+    resetNativeBridgeAdapter();
     vi.unstubAllGlobals();
     vi.resetAllMocks();
   });
@@ -50,6 +61,40 @@ describe("native OAuth link delivery", () => {
     const listener = watchNativeOAuthLinks(receive, true);
     await listener.ready;
     expect(receive.mock.calls).toEqual([[url]]);
+    listener.stop();
+  });
+
+  it.each(["launch first", "live first"])("keeps a single PKCE attempt when delivery is %s", async (ordering) => {
+    const stored = new Map<string, string>();
+    const openAuthBrowser = vi.fn(async () => undefined);
+    setNativeBridgeAdapter({
+      platform: "capacitor",
+      async getSecret(key) { return stored.get(key) ?? null; },
+      async setSecret(key, value) { stored.set(key, value); },
+      async removeSecret(key) { stored.delete(key); },
+      openAuthBrowser,
+      async printReceipt() {},
+      async notify() {},
+    });
+    appPlugin.getLaunchUrl.mockImplementation(async () => {
+      if (ordering === "live first") emit({ url: retryUrl });
+      return { url: retryUrl };
+    });
+    let attempt = Promise.resolve();
+    const listener = watchNativeOAuthLinks((url) => {
+      if (isNativeOAuthRetryUrl(url)) attempt = restartPkceFromNativeLink();
+    }, true);
+    await listener.ready;
+    await attempt;
+    const saved = stored.get("tampiloka.app.pkceRequest");
+    expect(openAuthBrowser).toHaveBeenCalledOnce();
+
+    // Deliver after the first browser open has settled and the App's in-flight guard would be clear.
+    emit({ url: retryUrl });
+    await attempt;
+    expect(openAuthBrowser).toHaveBeenCalledOnce();
+    expect(browserPlugin.close).toHaveBeenCalledOnce();
+    expect(stored.get("tampiloka.app.pkceRequest")).toBe(saved);
     listener.stop();
   });
 

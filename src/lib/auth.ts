@@ -6,7 +6,7 @@ import {
   generateOAuthState,
 } from "@tampiloka/auth-sdk";
 import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
-import { nativeBridge } from "./bridge";
+import { dismissNativeAuthBrowser, nativeBridge } from "./bridge";
 
 export type AppWorkspaceEntry = WorkspaceEntry;
 export type AppWorkspaceContext = WorkspaceContext;
@@ -22,6 +22,8 @@ const PKCE_REQUEST_KEY = "tampiloka.app.pkceRequest";
 const PKCE_VERIFIER_KEY = "tampiloka.app.pkceVerifier";
 const OAUTH_STATE_KEY = "tampiloka.app.oauthState";
 const LAST_ACTIVE_KEY = "tampiloka.app.lastActive";
+// Core's signed OAuth login requests have a ten-minute lifetime.
+const NATIVE_RETRY_WINDOW_MS = 10 * 60 * 1_000;
 
 export function getIdentityBaseUrl(): string {
   const configured = import.meta.env.VITE_IDENTITY_BASE_URL as string | undefined;
@@ -102,11 +104,54 @@ export function isTrustedServiceOrigin(rawUrl: string): boolean {
   return extra.includes(parsed.origin);
 }
 
-export async function startPkceSystemBrowserLogin(options?: {
+type PkceOptions = {
   identityBaseUrl?: string;
   clientId?: string;
   redirectUri?: string;
-}): Promise<{ authorizeUrl: string; state: string }> {
+};
+
+type PendingPkce = {
+  state?: string;
+  verifier?: string;
+  nativeRetryUntilMs?: number;
+};
+
+async function readPendingPkce(): Promise<PendingPkce | null> {
+  const raw = await nativeBridge.getSecret(PKCE_REQUEST_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as PendingPkce;
+  } catch {
+    return null;
+  }
+}
+
+function activeNativeRetryDeadline(request: PendingPkce | null): number | undefined {
+  const deadline = request?.nativeRetryUntilMs;
+  if (typeof deadline === "number" && Number.isFinite(deadline) && deadline > Date.now()) {
+    return deadline;
+  }
+}
+
+export async function startPkceSystemBrowserLogin(options?: PkceOptions) {
+  const previous = await readPendingPkce();
+  return openPkceAttempt(options, previous, activeNativeRetryDeadline(previous));
+}
+
+export async function restartPkceFromNativeLink(options?: PkceOptions): Promise<void> {
+  const previous = await readPendingPkce();
+  // Cold-start and live delivery can replay the same link without a delivery ID.
+  // Keep the marker through callback completion so a late replay cannot open a second browser.
+  if (activeNativeRetryDeadline(previous)) return;
+  await openPkceAttempt(options, previous, Date.now() + NATIVE_RETRY_WINDOW_MS, true);
+}
+
+async function openPkceAttempt(
+  options: PkceOptions | undefined,
+  previous: PendingPkce | null,
+  nativeRetryUntilMs: number | undefined,
+  retryInNativeBrowser = false,
+): Promise<{ authorizeUrl: string; state: string }> {
   if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
   const verifier = generateCodeVerifier();
   const challenge = await generateCodeChallenge(verifier);
@@ -122,18 +167,26 @@ export async function startPkceSystemBrowserLogin(options?: {
     state,
   });
 
-  await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier }));
+  await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier, nativeRetryUntilMs }));
   try {
+    if (retryInNativeBrowser) await dismissNativeAuthBrowser().catch(() => undefined);
     await nativeBridge.openAuthBrowser(authorizeUrl);
   } catch (error) {
-    await nativeBridge.removeSecret(PKCE_REQUEST_KEY).catch(() => undefined);
+    const restore = previous
+      ? nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify(previous))
+      : nativeBridge.removeSecret(PKCE_REQUEST_KEY);
+    await restore.catch(() => undefined);
     throw error;
   }
   return { authorizeUrl, state };
 }
 
-async function clearPendingPkce(): Promise<void> {
-  await nativeBridge.removeSecret(PKCE_REQUEST_KEY);
+async function clearPendingPkce(nativeRetryUntilMs?: number): Promise<void> {
+  if (nativeRetryUntilMs !== undefined) {
+    await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ nativeRetryUntilMs }));
+  } else {
+    await nativeBridge.removeSecret(PKCE_REQUEST_KEY);
+  }
   await nativeBridge.removeSecret(OAUTH_STATE_KEY);
   await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
 }
@@ -162,15 +215,14 @@ export async function handleOAuthCallbackUrl(
 
   const code = parsed.searchParams.get("code");
   const returnedState = parsed.searchParams.get("state");
-  const raw = await nativeBridge.getSecret(PKCE_REQUEST_KEY);
-  const request = raw ? JSON.parse(raw) as { state: string; verifier: string } : null;
+  const request = await readPendingPkce();
   const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
   const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
 
   if (!returnedState || !expectedState || returnedState !== expectedState) {
     throw new Error("OAUTH_STATE_MISMATCH");
   }
-  await clearPendingPkce();
+  await clearPendingPkce(activeNativeRetryDeadline(request));
   if (parsed.searchParams.has("error")) {
     throw new Error("OAUTH_CALLBACK_ERROR");
   }
@@ -328,7 +380,7 @@ async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
     bundle = pendingLocalRevocation ?? await readTokenBundle();
     // Android may update the in-memory preferences before reporting a failed disk commit.
     pendingLocalRevocation = bundle;
-    await clearPendingPkce();
+    await clearPendingPkce(activeNativeRetryDeadline(await readPendingPkce()));
     await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
   } catch {
     throw new LocalSessionRemovalError();

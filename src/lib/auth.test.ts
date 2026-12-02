@@ -5,6 +5,7 @@ import {
   handleOAuthCallbackUrl,
   isTrustedServiceOrigin,
   LocalSessionRemovalError,
+  restartPkceFromNativeLink,
   startPkceSystemBrowserLogin,
 } from "./auth";
 import {
@@ -205,6 +206,38 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
       { identityBaseUrl },
     )).rejects.toThrow("OAUTH_ISSUER_MISMATCH");
     expect(store.has("tampiloka.app.pkceRequest")).toBe(true);
+  });
+
+  it("preserves the manual restart and keeps late retries blocked through the callback", async () => {
+    const { bridge, openedUrls, store } = createMemoryBridge();
+    setNativeBridgeAdapter(bridge);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const pkceKey = "tampiloka.app.pkceRequest";
+    try {
+      await restartPkceFromNativeLink();
+      const first = JSON.parse(store.get(pkceKey)!);
+      const manual = await startPkceSystemBrowserLogin();
+      expect(manual.state).not.toBe(first.state);
+      const current = store.get(pkceKey);
+
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(2);
+      expect(store.get(pkceKey)).toBe(current);
+
+      await handleOAuthCallbackUrl(
+        `tampiloka://auth/callback?code=fixture&state=${manual.state}`,
+        { fetchImpl: async () => Response.json({ access_token: "fixture-access" }) },
+      );
+      expect(JSON.parse(store.get(pkceKey)!)).toEqual({ nativeRetryUntilMs: first.nativeRetryUntilMs });
+
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(2);
+      clock.mockReturnValue(first.nativeRetryUntilMs + 1);
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(3);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("never opens the browser or persists a verifier when Android Keystore rejects PKCE storage", async () => {
