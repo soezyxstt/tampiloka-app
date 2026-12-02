@@ -187,7 +187,9 @@ try {
   assert.match(photo.headers.get("cache-control"), /private, no-store/);
   assert.equal(photo.headers.get("content-type"), "image/jpeg");
   assert.ok((await photo.arrayBuffer()).byteLength > 0);
-  assert.equal((await call(row.evidence.readUrl, { headers: scoped(staff) })).status, 404);
+  const deniedProof = await call(row.evidence.readUrl, { headers: scoped(staff) });
+  assert.ok([403, 404].includes(deniedProof.status), "Staff cannot read an owner’s proof");
+  assert.notEqual(deniedProof.headers.get("content-type"), "image/jpeg");
   console.log("Matched Core/Cafe over HTTP: native PKCE; credentialless feedback and push; staff attendance; scoped owner review and JPEG evidence.");
 } finally {
   await Promise.all([identityServer, cafeServer].filter(Boolean).map(server => new Promise(done => server.close(done))));
