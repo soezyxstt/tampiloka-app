@@ -18,6 +18,7 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
   const [selection, setSelection] = useState<ActiveWorkspaceSelection | null>(() => loadLastActiveSelection(userId));
   const { businesses, workspace, services, service, outlet } = resolveWorkspaceSelection(context, selection);
   const orgId = workspace?.organization.id;
+  const hasWorkspaceChoices = businesses.length > 1 || services.length > 1 || (service?.outlets.length ?? 0) > 1;
   const scope = orgId && service && outlet ? { orgId, outletId: outlet.id, serviceId: service.id } : null;
 
   function select(next: ActiveWorkspaceSelection) {
@@ -42,7 +43,7 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
 
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-4 sm:px-6">
         {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-        {(businesses.length > 1 || services.length > 1 || (service?.outlets.length ?? 0) > 1) && <div className="grid gap-3 sm:grid-cols-3">
+        {hasWorkspaceChoices && <div className="grid gap-3 sm:grid-cols-3">
           {businesses.length > 1 && <label className="block text-xs font-semibold text-zinc-600">
             Bisnis
             <select value={workspace?.organization.id ?? ""} onChange={event => select({ organizationId: event.target.value })}

@@ -15,7 +15,7 @@ on:
 
 env:
   TAMPILOKA_CORE_REF: ${{ inputs.core_ref || '02098d9524dd4826bc500208f8e1718632dc5fc9' }}
-  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || '647233fcc3b910099226c0702374cd24efc30a67' }}
+  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || '3011d31572eadccf3596cff415b3eac751a419b8' }}
 
 jobs:
   web-verify:
