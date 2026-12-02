@@ -161,8 +161,10 @@ export function App() {
     setError(null);
     setSigningOut(true);
     try {
-      const push = await unregisterMobileOrders().then(() => true, () => false);
-      await clearAppSession();
+      let push = true;
+      await clearAppSession({ onDisconnectDevice: async deregister => {
+        push = await unregisterMobileOrders(deregister).then(() => true, () => false);
+      } });
       if (!push) setError("Sesi ditutup. Penghentian notifikasi perangkat belum dapat dikonfirmasi.");
     } catch (failure) {
       if (failure instanceof LocalSessionRemovalError) {

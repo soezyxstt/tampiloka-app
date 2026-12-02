@@ -7,7 +7,7 @@ import {
 } from "@tampiloka/auth-sdk";
 import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
 import { dismissNativeAuthBrowser, nativeBridge } from "./bridge";
-import { isDeviceSessionLocked } from "./device";
+import { getDeviceLockGeneration, isDeviceSessionLocked } from "./device";
 
 export type AppWorkspaceEntry = WorkspaceEntry;
 export type AppWorkspaceContext = WorkspaceContext;
@@ -158,7 +158,8 @@ async function openPkceAttempt(
   nativeRetryUntilMs: number | undefined,
   retryInNativeBrowser = false,
 ): Promise<{ authorizeUrl: string; state: string }> {
-  if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
+  if (signOutInFlight || localRemovalFailed) throw new LocalSessionRemovalError();
+  requireCurrentSession(generation);
   const verifier = generateCodeVerifier();
   const challenge = await generateCodeChallenge(verifier);
   const state = generateOAuthState();
@@ -213,6 +214,7 @@ export async function handleOAuthCallbackUrl(
 ): Promise<StoredTokenBundle> {
   if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
   const generation = sessionGeneration;
+  if (signOutInFlight || localRemovalFailed) throw new Error("OAUTH_SESSION_CLOSING");
   const redirectUri = options?.redirectUri ?? getOAuthRedirectUri();
   if (!isOAuthCallbackUrl(callbackUrl, redirectUri)) {
     throw new Error("OAUTH_UNEXPECTED_CALLBACK");
@@ -302,6 +304,7 @@ let storedSessionMutation = Promise.resolve();
 let refreshInFlight: { generation: number; result: Promise<StoredTokenBundle | null> } | null = null;
 let signOutInFlight: Promise<void> | null = null;
 let pendingLocalRevocation: StoredTokenBundle | null = null;
+let localRemovalFailed = false;
 
 function changeStoredSession<T>(work: () => Promise<T>): Promise<T> {
   const result = storedSessionMutation.then(work);
@@ -310,7 +313,7 @@ function changeStoredSession<T>(work: () => Promise<T>): Promise<T> {
 }
 
 function isCurrentSession(generation: number) {
-  return generation === sessionGeneration && !signOutInFlight && !pendingLocalRevocation;
+  return generation === sessionGeneration && !signOutInFlight && !localRemovalFailed && !pendingLocalRevocation;
 }
 
 function requireCurrentSession(generation: number) {
@@ -319,7 +322,8 @@ function requireCurrentSession(generation: number) {
 
 export function captureAppSession(): () => boolean {
   const generation = sessionGeneration;
-  return () => isCurrentSession(generation) && !isDeviceSessionLocked();
+  const lockGeneration = getDeviceLockGeneration();
+  return () => isCurrentSession(generation) && lockGeneration === getDeviceLockGeneration() && !isDeviceSessionLocked();
 }
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
@@ -432,36 +436,50 @@ export async function fetchAppWorkspaces(signal?: AbortSignal): Promise<AppWorks
   return isCurrent() ? data : null;
 }
 
-export function clearAppSession(options?: TokenRequestOptions): Promise<void> {
+type SignOutOptions = TokenRequestOptions & {
+  onDisconnectDevice?: (deregister: (installationId: string) => Promise<void>) => Promise<void>;
+};
+
+export function clearAppSession(options?: SignOutOptions): Promise<void> {
   if (!signOutInFlight) {
     const refresh = refreshInFlight?.generation === sessionGeneration ? refreshInFlight.result : undefined;
     sessionGeneration++;
-    signOutInFlight = closeAppSession(options, refresh).finally(() => {
-      signOutInFlight = null;
-    });
+    signOutInFlight = closeAppSession(options, refresh).finally(() => { signOutInFlight = null; });
   }
   return signOutInFlight;
 }
 
-async function closeAppSession(options?: TokenRequestOptions, refresh?: Promise<StoredTokenBundle | null>): Promise<void> {
+async function closeAppSession(options?: SignOutOptions, refresh?: Promise<StoredTokenBundle | null>): Promise<void> {
   const fetchFn = options?.fetchImpl ?? fetch;
   const rotated = await refresh?.catch(() => null);
-  let bundle: StoredTokenBundle | null;
+  let bundle: StoredTokenBundle | null = null;
   try {
-    bundle = await changeStoredSession(async () => {
-      const current = pendingLocalRevocation ?? rotated ?? await readTokenBundle();
-      // Android may update the in-memory preferences before reporting a failed disk commit.
-      pendingLocalRevocation = current;
+    await changeStoredSession(async () => {
+      bundle = pendingLocalRevocation ?? rotated ?? await readTokenBundle();
+      // Android may update memory before reporting a failed disk commit.
+      pendingLocalRevocation = bundle;
       await clearPendingPkce(activeNativeRetryDeadline(await readPendingPkce()));
       await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
-      return current;
     });
   } catch {
+    localRemovalFailed = true;
     throw new LocalSessionRemovalError();
   }
+  localRemovalFailed = false;
   pendingLocalRevocation = null;
+  await finishSignOut(bundle, options, fetchFn);
+}
 
+async function finishSignOut(bundle: StoredTokenBundle | null, options: SignOutOptions | undefined, fetchFn: typeof fetch) {
   const baseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
+  await options?.onDisconnectDevice?.(async installationId => {
+    if (!bundle) throw new Error("OAUTH_SESSION_UNAVAILABLE");
+    const response = await fetchFn(`${baseUrl}/v1/native/devices/${encodeURIComponent(installationId)}`, {
+      method: "DELETE", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(5_000),
+      headers: { authorization: `Bearer ${bundle.accessToken}` },
+    });
+    if (!response.ok) throw new Error("OAUTH_DEVICE_REMOVAL_FAILED");
+  }).catch(() => undefined);
   const requests: Promise<Response>[] = [];
   if (bundle) {
     requests.push(fetchFn(`${baseUrl}/api/auth/oauth2/revoke`, {

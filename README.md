@@ -97,3 +97,18 @@ biometrik, izin lokasi dan kamera, serta notifikasi foreground dan
 background. Di desktop uji installer, notifikasi sistem, serta penerimaan
 paket resmi dan penolakan paket yang tanda tangannya tidak cocok. Pengujian
 web/build CI saja tidak memverifikasi fitur perangkat tersebut.
+
+## Regresi lokal
+
+Jalankan `pnpm test` untuk skenario refresh bersamaan dengan penguncian,
+keluar, dan masuk ulang. Untuk menguji struk di Chrome, jalankan
+`CAFE_E2E_BROWSER=/path/to/chrome node scripts/verify-browser-receipt.mjs`
+dengan dependensi Cafe sibling terpasang. `RECEIPT_SCREENSHOT` dapat menunjuk
+ke berkas PNG untuk merekam hasil.
+
+Setelah membangun `@tampiloka/contracts`, `@tampiloka/auth-sdk`, dan
+`@tampiloka/identity` dari Core yang memuat feedback dan notifikasi, jalankan
+`node --experimental-strip-types scripts/verify-local-tenant-integration.mjs <core> <cafe-phase-5>`.
+Skrip memakai dua server loopback dan penyimpanan sementara untuk memeriksa
+PKCE, feedback beserta lampiran, registrasi push tanpa cookie, serta
+presensi dan bukti foto yang dibatasi per outlet.

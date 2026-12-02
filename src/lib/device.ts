@@ -2,14 +2,24 @@ import { detectAppPlatform, nativeBridge } from "./bridge";
 
 const BIOMETRIC_KEY = "tampiloka.app.biometricUnlock";
 let sessionLocked = false;
+let lockGeneration = 0;
 
 export function isDeviceSessionLocked(): boolean {
   return sessionLocked;
 }
 
-export async function lockOptedInSession(): Promise<boolean> {
+export function getDeviceLockGeneration(): number {
+  return lockGeneration;
+}
+
+export async function lockOptedInSession(canLock: () => boolean = () => true): Promise<boolean> {
   if (detectAppPlatform() !== "capacitor") return false;
-  sessionLocked = (await nativeBridge.getSecret(BIOMETRIC_KEY)) === "enabled";
+  const enabled = (await nativeBridge.getSecret(BIOMETRIC_KEY)) === "enabled";
+  if (!canLock()) return false;
+  if (enabled && !sessionLocked) {
+    sessionLocked = true;
+    lockGeneration++;
+  }
   return sessionLocked;
 }
 

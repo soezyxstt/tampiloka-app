@@ -14,8 +14,8 @@ on:
         type: string
 
 env:
-  TAMPILOKA_CORE_REF: ${{ inputs.core_ref || '02098d9524dd4826bc500208f8e1718632dc5fc9' }}
-  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || '3011d31572eadccf3596cff415b3eac751a419b8' }}
+  TAMPILOKA_CORE_REF: ${{ inputs.core_ref || '467e647bd9d9e6784fbc91a8755ccd4726df3a11' }}
+  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || '10cdecf72dcd682dee71d07fc521c251599297c2' }}
 
 jobs:
   web-verify:
@@ -51,6 +51,22 @@ jobs:
           pnpm test
           pnpm typecheck
           pnpm build
+      - name: Verify rendered kitchen actions and receipt
+        shell: bash
+        run: |
+          export CAFE_E2E_BROWSER="$(command -v google-chrome || command -v chromium)"
+          test -x "$CAFE_E2E_BROWSER"
+          export CAFE_E2E_SCREENSHOTS="$RUNNER_TEMP/portal-review"
+          mkdir -p "$CAFE_E2E_SCREENSHOTS"
+          cd tampiloka-cafe
+          pnpm test:gula-padi
+          cd ../tampiloka-app
+          RECEIPT_SCREENSHOT="$CAFE_E2E_SCREENSHOTS/receipt.png" node scripts/verify-browser-receipt.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portal-review-screenshots
+          path: ${{ runner.temp }}/portal-review/*.png
+          if-no-files-found: error
 
   android-apk:
     needs: web-verify

@@ -1,3 +1,5 @@
+import { printBrowserReceipt } from "./print-receipt";
+
 export type AppPlatform = "web" | "capacitor" | "tauri";
 
 interface TauriInternals {
@@ -274,7 +276,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
         await printer.printReceipt(payload);
         return;
       }
-      window.print();
+      printBrowserReceipt(payload);
     },
 
     async notify(payload: { title: string; body: string }): Promise<void> {
