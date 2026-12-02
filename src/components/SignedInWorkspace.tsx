@@ -35,6 +35,7 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
   const service = services.find(entry => entry.id === selection?.serviceId) ?? services[0];
   const outlet = service?.outlets.find(entry => entry.id === selection?.outletId) ?? service?.outlets[0];
   const orgId = workspace?.organization.id;
+  const hasWorkspaceChoices = businesses.length > 1 || services.length > 1 || (service?.outlets.length ?? 0) > 1;
   const scope = orgId && service && outlet ? { orgId, outletId: outlet.id, serviceId: service.id } : null;
 
   function select(organizationId: string, serviceId?: string, outletId?: string) {
@@ -60,22 +61,22 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
 
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-4 sm:px-6">
         {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-        {workspace && <div className="grid gap-3 sm:grid-cols-3">
-          <label className="block text-xs font-semibold text-zinc-600">
+        {workspace && hasWorkspaceChoices && <div className="grid gap-3 sm:grid-cols-3">
+          {businesses.length > 1 && <label className="block text-xs font-semibold text-zinc-600">
             Bisnis
             <select value={workspace.organization.id} onChange={event => select(event.target.value)}
               className="mt-1 block min-h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900">
               {businesses.map(entry => <option key={entry.organization.id} value={entry.organization.id}>{entry.organization.name}</option>)}
             </select>
-          </label>
-          {service && <label className="block text-xs font-semibold text-zinc-600">
+          </label>}
+          {services.length > 1 && service && <label className="block text-xs font-semibold text-zinc-600">
             Layanan
             <select value={service.id} onChange={event => select(workspace.organization.id, event.target.value)}
               className="mt-1 block min-h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900">
               {services.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
             </select>
           </label>}
-          {outlet && service && <label className="block text-xs font-semibold text-zinc-600">
+          {outlet && service && service.outlets.length > 1 && <label className="block text-xs font-semibold text-zinc-600">
             Outlet
             <select value={outlet.id} onChange={event => select(workspace.organization.id, service.id, event.target.value)}
               className="mt-1 block min-h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900">
