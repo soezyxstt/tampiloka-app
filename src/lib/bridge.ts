@@ -151,7 +151,8 @@ function createDefaultBridge(): NativeBridgeAdapter {
 
       if (platform === "capacitor") {
         const plugin = await capacitorSecureStorage();
-        await plugin.set({ key, value });
+        const stored = await plugin.set({ key, value });
+        if (!stored.value) throw new Error("SECURE_STORAGE_WRITE_FAILED");
         return;
       }
 
@@ -173,7 +174,8 @@ function createDefaultBridge(): NativeBridgeAdapter {
       if (platform === "capacitor") {
         const plugin = await capacitorSecureStorage();
         try {
-          await plugin.remove({ key });
+          const removed = await plugin.remove({ key });
+          if (!removed.value) throw new Error("SECURE_STORAGE_REMOVE_FAILED");
         } catch (error) {
           if (!isMissingCapacitorSecret(error)) throw error;
         }

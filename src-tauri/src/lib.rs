@@ -1,6 +1,7 @@
 use keyring::Entry;
 use std::fs;
 use std::process::Command;
+use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
 const KEYRING_SERVICE: &str = "site.tampiloka.app";
@@ -159,7 +160,12 @@ fn tampiloka_notify(payload: serde_json::Value) -> Result<(), String> {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| {}));
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
 
     builder
         .plugin(tauri_plugin_deep_link::init())

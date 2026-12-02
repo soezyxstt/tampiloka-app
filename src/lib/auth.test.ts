@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearAppSession,
   getValidAccessToken,
   handleOAuthCallbackUrl,
   isTrustedServiceOrigin,
+  LocalSessionRemovalError,
   startPkceSystemBrowserLogin,
 } from "./auth";
 import {
@@ -11,6 +12,35 @@ import {
   setNativeBridgeAdapter,
   type NativeBridgeAdapter,
 } from "./bridge";
+
+const { androidStorage, mobileBrowser } = vi.hoisted(() => ({
+  androidStorage: { getPlatform: vi.fn(), get: vi.fn(), set: vi.fn(), remove: vi.fn() },
+  mobileBrowser: { open: vi.fn() },
+}));
+vi.mock("capacitor-secure-storage-plugin", () => ({ SecureStoragePlugin: androidStorage }));
+vi.mock("@capacitor/browser", () => ({ Browser: mobileBrowser }));
+
+function stubAndroidStorage() {
+  const store = new Map<string, string>();
+  const fallback = { getItem: vi.fn(), setItem: vi.fn(), removeItem: vi.fn() };
+  vi.stubGlobal("Capacitor", { isNativePlatform: () => true });
+  vi.stubGlobal("sessionStorage", fallback);
+  androidStorage.getPlatform.mockResolvedValue({ value: "android" });
+  androidStorage.get.mockImplementation(async ({ key }) => {
+    const value = store.get(key);
+    if (!value) throw new Error("Item with given key does not exist");
+    return { value };
+  });
+  androidStorage.set.mockImplementation(async ({ key, value }) => {
+    store.set(key, value);
+    return { value: true };
+  });
+  androidStorage.remove.mockImplementation(async ({ key }) => {
+    store.delete(key);
+    return { value: true };
+  });
+  return { store, fallback };
+}
 
 function createMemoryBridge(): {
   bridge: NativeBridgeAdapter;
@@ -46,6 +76,8 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
 
   afterEach(() => {
     resetNativeBridgeAdapter();
+    vi.unstubAllGlobals();
+    vi.resetAllMocks();
   });
 
   it("completes PKCE authorize -> callback state verification -> token exchange -> auto refresh -> logout", async () => {
@@ -108,6 +140,7 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
       },
     );
     expect(bundle.accessToken).toBe("acc_initial");
+    expect(store.has("tampiloka.app.pkceRequest")).toBe(false);
     expect(store.has("tampiloka.app.pkceVerifier")).toBe(false);
 
     // 3. Auto-refresh rotates expired token
@@ -154,7 +187,7 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
         { identityBaseUrl: "https://auth.tampiloka.site" },
       ),
     ).rejects.toThrow("OAUTH_STATE_MISMATCH");
-    expect(store.has("tampiloka.app.pkceVerifier")).toBe(true);
+    expect(store.has("tampiloka.app.pkceRequest")).toBe(true);
   });
 
   it("rejects callbacks for a different path or Identity issuer before exchanging a code", async () => {
@@ -170,7 +203,59 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
       `tampiloka://auth/callback?code=code&state=${state}&iss=https%3A%2F%2Fother.example`,
       { identityBaseUrl },
     )).rejects.toThrow("OAUTH_ISSUER_MISMATCH");
-    expect(store.has("tampiloka.app.pkceVerifier")).toBe(true);
+    expect(store.has("tampiloka.app.pkceRequest")).toBe(true);
+  });
+
+  it("never opens the browser or persists a verifier when Android Keystore rejects PKCE storage", async () => {
+    const { store, fallback } = stubAndroidStorage();
+    androidStorage.set.mockRejectedValueOnce(new Error("Android Keystore is unavailable"));
+
+    await expect(startPkceSystemBrowserLogin()).rejects.toThrow("Android Keystore is unavailable");
+
+    expect(store.size).toBe(0);
+    expect(mobileBrowser.open).not.toHaveBeenCalled();
+    expect(fallback.setItem).not.toHaveBeenCalled();
+  });
+
+  it("does not persist a refresh token when Android encrypted storage rejects the token bundle", async () => {
+    const { store, fallback } = stubAndroidStorage();
+    const { state } = await startPkceSystemBrowserLogin();
+    const fetchImpl = async () => Response.json({
+      access_token: "fixture-access",
+      refresh_token: "fixture-refresh",
+      expires_in: 900,
+    });
+    androidStorage.set.mockRejectedValueOnce(new Error("Unable to persist encrypted credential"));
+
+    await expect(handleOAuthCallbackUrl(
+      `tampiloka://auth/callback?code=fixture-code&state=${state}`,
+      { fetchImpl },
+    )).rejects.toThrow("Unable to persist encrypted credential");
+
+    expect(store.size).toBe(0);
+    expect(fallback.setItem).not.toHaveBeenCalled();
+  });
+
+  it("reports a local sign-out failure and permits a retry without losing the refresh token", async () => {
+    const { bridge, store } = createMemoryBridge();
+    setNativeBridgeAdapter(bridge);
+    const key = "tampiloka.app.tokenBundle";
+    store.set(key, JSON.stringify({ accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAtMs: 1 }));
+    const removeSecret = bridge.removeSecret;
+    bridge.removeSecret = async (name) => {
+      if (name === key) throw new Error("Unable to remove encrypted credential");
+      await removeSecret(name);
+    };
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 200 }));
+
+    await expect(clearAppSession({ fetchImpl })).rejects.toBeInstanceOf(LocalSessionRemovalError);
+    expect(store.has(key)).toBe(true);
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    bridge.removeSecret = removeSecret;
+    await clearAppSession({ fetchImpl });
+    expect(store.has(key)).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("blocks untrusted service origins from receiving Bearer tokens", () => {

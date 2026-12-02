@@ -18,6 +18,7 @@ export interface StoredTokenBundle {
 }
 
 const TOKEN_BUNDLE_KEY = "tampiloka.app.tokenBundle";
+const PKCE_REQUEST_KEY = "tampiloka.app.pkceRequest";
 const PKCE_VERIFIER_KEY = "tampiloka.app.pkceVerifier";
 const OAUTH_STATE_KEY = "tampiloka.app.oauthState";
 const LAST_ACTIVE_KEY = "tampiloka.app.lastActive";
@@ -110,9 +111,6 @@ export async function startPkceSystemBrowserLogin(options?: {
   const challenge = await generateCodeChallenge(verifier);
   const state = generateOAuthState();
 
-  await nativeBridge.setSecret(PKCE_VERIFIER_KEY, verifier);
-  await nativeBridge.setSecret(OAUTH_STATE_KEY, state);
-
   const identityBaseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   const authorizeUrl = buildAuthorizeUrl({
     identityBaseUrl,
@@ -123,14 +121,20 @@ export async function startPkceSystemBrowserLogin(options?: {
     state,
   });
 
+  await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier }));
   try {
     await nativeBridge.openAuthBrowser(authorizeUrl);
   } catch (error) {
-    await nativeBridge.removeSecret(OAUTH_STATE_KEY);
-    await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
+    await nativeBridge.removeSecret(PKCE_REQUEST_KEY).catch(() => undefined);
     throw error;
   }
   return { authorizeUrl, state };
+}
+
+async function clearPendingPkce(): Promise<void> {
+  await nativeBridge.removeSecret(PKCE_REQUEST_KEY);
+  await nativeBridge.removeSecret(OAUTH_STATE_KEY);
+  await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
 }
 
 export async function handleOAuthCallbackUrl(
@@ -156,14 +160,15 @@ export async function handleOAuthCallbackUrl(
 
   const code = parsed.searchParams.get("code");
   const returnedState = parsed.searchParams.get("state");
-  const expectedState = await nativeBridge.getSecret(OAUTH_STATE_KEY);
-  const verifier = await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
+  const raw = await nativeBridge.getSecret(PKCE_REQUEST_KEY);
+  const request = raw ? JSON.parse(raw) as { state: string; verifier: string } : null;
+  const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
+  const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
 
   if (!returnedState || !expectedState || returnedState !== expectedState) {
     throw new Error("OAUTH_STATE_MISMATCH");
   }
-  await nativeBridge.removeSecret(OAUTH_STATE_KEY);
-  await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
+  await clearPendingPkce();
   if (parsed.searchParams.has("error")) {
     throw new Error("OAUTH_CALLBACK_ERROR");
   }
@@ -209,6 +214,12 @@ type TokenRequestOptions = {
   clientId?: string;
   fetchImpl?: typeof fetch;
 };
+
+export class LocalSessionRemovalError extends Error {
+  constructor() {
+    super("OAUTH_LOCAL_SESSION_REMOVAL_FAILED");
+  }
+}
 
 let refreshInFlight: Promise<string | null> | null = null;
 let signOutInFlight: Promise<void> | null = null;
@@ -306,14 +317,17 @@ export function clearAppSession(options?: TokenRequestOptions): Promise<void> {
 
 async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
   const fetchFn = options?.fetchImpl ?? fetch;
-  const baseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   await refreshInFlight?.catch(() => undefined);
-  const bundle = await readTokenBundle();
+  let bundle: StoredTokenBundle | null;
+  try {
+    bundle = await readTokenBundle();
+    await clearPendingPkce();
+    await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+  } catch {
+    throw new LocalSessionRemovalError();
+  }
 
-  await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
-  await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
-  await nativeBridge.removeSecret(OAUTH_STATE_KEY);
-
+  const baseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   const requests: Promise<Response>[] = [];
   if (bundle) {
     requests.push(fetchFn(`${baseUrl}/api/auth/oauth2/revoke`, {

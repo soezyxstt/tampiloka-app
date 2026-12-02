@@ -6,6 +6,7 @@ import {
   getOAuthRedirectUri,
   handleOAuthCallbackUrl,
   isOAuthCallbackUrl,
+  LocalSessionRemovalError,
   loadLastActiveSelection,
   saveLastActiveSelection,
   startPkceSystemBrowserLogin,
@@ -25,6 +26,7 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
   const initialized = useRef(false);
@@ -82,6 +84,24 @@ export function App() {
     callback.current = { url, done };
     return done;
   }, [load]);
+
+  async function signOut() {
+    setError(null);
+    setSigningOut(true);
+    try {
+      await clearAppSession();
+      setCtx(null);
+    } catch (error) {
+      if (error instanceof LocalSessionRemovalError) {
+        setError("Penghapusan sesi di perangkat ini belum terkonfirmasi. Coba keluar lagi.");
+      } else {
+        setCtx(null);
+        setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
+      }
+    } finally {
+      setSigningOut(false);
+    }
+  }
 
   useEffect(() => {
     if (platform === "web") {
@@ -196,24 +216,22 @@ export function App() {
             <span className="text-xs text-zinc-500">{ctx.user.name}</span>
             <button
               type="button"
-              onClick={async () => {
-                try {
-                  await clearAppSession();
-                } catch {
-                  setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
-                } finally {
-                  setCtx(null);
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+              disabled={signingOut}
+              onClick={() => void signOut()}
+              className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
             >
-              <LogOut className="h-3.5 w-3.5" /> Keluar
+              <LogOut className="h-3.5 w-3.5" /> {signingOut ? "Sedang keluar…" : "Keluar"}
             </button>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-4xl space-y-6 px-5 py-6">
+        {error && (
+          <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+            {error}
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           {ctx.workspaces.map((ws) => (
             <button
