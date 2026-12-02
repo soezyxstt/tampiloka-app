@@ -7,6 +7,7 @@ import {
 } from "@tampiloka/auth-sdk";
 import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
 import { dismissNativeAuthBrowser, nativeBridge } from "./bridge";
+import { isDeviceSessionLocked } from "./device";
 
 export type AppWorkspaceEntry = WorkspaceEntry;
 export type AppWorkspaceContext = WorkspaceContext;
@@ -85,6 +86,7 @@ export function isTrustedServiceOrigin(rawUrl: string): boolean {
     return false;
   }
 
+  if (parsed.username || parsed.password || parsed.hash || parsed.search) return false;
   if (parsed.protocol === "https:" && parsed.hostname.endsWith(".tampiloka.site")) {
     return true;
   }
@@ -101,7 +103,7 @@ export function isTrustedServiceOrigin(rawUrl: string): boolean {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  return extra.includes(parsed.origin);
+  return parsed.protocol === "https:" && extra.includes(parsed.origin);
 }
 
 type PkceOptions = {
@@ -317,12 +319,13 @@ function requireCurrentSession(generation: number) {
 
 export function captureAppSession(): () => boolean {
   const generation = sessionGeneration;
-  return () => isCurrentSession(generation);
+  return () => isCurrentSession(generation) && !isDeviceSessionLocked();
 }
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
+  const allowed = captureAppSession();
+  if (!allowed()) return null;
   const generation = sessionGeneration;
-  if (!isCurrentSession(generation)) return null;
   if (refreshInFlight?.generation !== generation) {
     const refresh = { generation, result: resolveTokenBundle(generation, options) };
     refreshInFlight = refresh;
@@ -334,9 +337,9 @@ export async function getValidAccessToken(options?: TokenRequestOptions): Promis
 
   try {
     const bundle = await refreshInFlight.result;
-    return isCurrentSession(generation) ? bundle?.accessToken ?? null : null;
+    return allowed() ? bundle?.accessToken ?? null : null;
   } catch (error) {
-    if (!isCurrentSession(generation)) return null;
+    if (!allowed()) return null;
     throw error;
   }
 }

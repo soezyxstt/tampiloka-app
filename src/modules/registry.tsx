@@ -1,11 +1,16 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CafeWorkspace } from "@tampiloka/cafe-workspace";
+import { AttendanceReport } from "../components/AttendanceReport";
+import { AttendancePanel } from "../components/AttendancePanel";
+import { CameraDialog } from "../components/CameraDialog";
 import { captureAppSession, getAccessTokenForService, isTrustedServiceOrigin } from "../lib/auth";
-import { nativeBridge } from "../lib/bridge";
+import { detectAppPlatform, nativeBridge } from "../lib/bridge";
+import { pulse } from "../lib/device";
 
 export interface ActiveServiceProps {
   organizationName: string;
-  outletId?: string;
+  organizationSlug: string;
+  outletId: string;
   outletSlug: string;
   outletName: string;
   serviceInstanceId: string;
@@ -13,25 +18,27 @@ export interface ActiveServiceProps {
   serviceLabel: string;
   apiBaseUrl: string;
   roleLabel: string;
-  isScopeCurrent: () => boolean;
+  isScopeCurrent?: () => boolean;
 }
 
-/**
- * Single modular workspace host inside `tampiloka-app` (shared by `app.tampiloka.site`, Android, iOS, and Desktop).
- * Consumes `@tampiloka/cafe-workspace` directly — zero duplicated Cafe UI!
- */
-export function ServiceWorkspaceHost({
-  organizationName,
-  outletId,
-  outletSlug,
-  outletName,
-  serviceInstanceId,
-  serviceType,
-  serviceLabel,
-  apiBaseUrl,
-  roleLabel,
-  isScopeCurrent,
+export function ServiceWorkspaceHost(props: ActiveServiceProps) {
+  if (!isTrustedServiceOrigin(props.apiBaseUrl)) {
+    return <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+      Origin layanan ini belum terdaftar sebagai origin tepercaya.
+    </p>;
+  }
+  if (props.serviceType === "cafe") return <CafeService {...props} />;
+  return <p className="rounded-xl border border-zinc-200 bg-white p-4 text-sm text-zinc-600">
+    Modul {props.serviceLabel} belum tersedia di portal.
+  </p>;
+}
+
+function CafeService({
+  organizationName, organizationSlug, outletId, outletSlug, outletName,
+  serviceInstanceId, apiBaseUrl, roleLabel, isScopeCurrent,
 }: ActiveServiceProps) {
+  const [scanning, setScanning] = useState(false);
+  const scan = useRef<((value: string | null) => void) | null>(null);
   const mounted = useRef(false);
   const [isSessionCurrent] = useState(captureAppSession);
   useLayoutEffect(() => {
@@ -39,59 +46,69 @@ export function ServiceWorkspaceHost({
     return () => { mounted.current = false; };
   }, []);
   const isActive = useCallback(
-    () => mounted.current && isScopeCurrent() && isSessionCurrent(),
+    () => mounted.current && (!isScopeCurrent || isScopeCurrent()) && isSessionCurrent(),
     [isScopeCurrent, isSessionCurrent],
   );
+  useEffect(() => () => scan.current?.(null), []);
+
   const getAccessToken = useCallback(async () => {
     if (!isActive()) throw new Error("Sesi atau outlet telah berubah.");
     const token = await getAccessTokenForService(apiBaseUrl);
     if (!isActive() || !token) throw new Error("Sesi untuk outlet ini sudah tidak aktif.");
     return token;
   }, [apiBaseUrl, isActive]);
+  const scanTableCode = useCallback(() => {
+    scan.current?.(null);
+    setScanning(true);
+    return new Promise<string | null>(resolve => { scan.current = resolve; });
+  }, []);
 
-  if (!isTrustedServiceOrigin(apiBaseUrl)) {
-    return (
-      <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-800">
-        URL layanan <code>{apiBaseUrl}</code> diblokir karena bukan origin
-        Tampiloka yang tepercaya.
-      </div>
-    );
+  function finishScan(code: string | null) {
+    scan.current?.(code);
+    scan.current = null;
+    setScanning(false);
   }
 
-  if (serviceType === "cafe") {
-    return (
-      <CafeWorkspace
-        organizationName={organizationName}
-        outletSlug={outletSlug}
-        outletName={outletName}
-        coreOutletId={outletId}
-        serviceInstanceId={serviceInstanceId}
-        apiBaseUrl={apiBaseUrl}
-        roleLabel={roleLabel}
-        getAccessToken={getAccessToken}
-        onPrintReceipt={(payload) => {
-          if (isActive()) return nativeBridge.printReceipt(payload);
-        }}
-        onNotify={(payload) => {
-          if (isActive()) return nativeBridge.notify(payload);
-        }}
-      />
-    );
-  }
-
-  return (
-    <div className="rounded-3xl border border-zinc-200 bg-white p-6 shadow-sm">
-      <div className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-        {organizationName} · {serviceType}
-      </div>
-      <h2 className="mt-1 text-xl font-bold text-zinc-900">
-        {serviceLabel} — {outletName}
-      </h2>
-      <p className="mt-2 text-sm text-zinc-500">
-        Modul workspace untuk layanan <strong>{serviceType}</strong> akan
-        diaktifkan setelah vertical slice Cafe selesai terverifikasi di staging.
-      </p>
-      <div className="mt-3 font-mono text-xs text-zinc-400">{apiBaseUrl}</div>
-    </div>
-  );
+  return <>
+    <CafeWorkspace
+      organizationName={organizationName} outletSlug={outletSlug} outletName={outletName}
+      coreOutletId={outletId} serviceInstanceId={serviceInstanceId} apiBaseUrl={apiBaseUrl}
+      roleLabel={roleLabel} getAccessToken={getAccessToken} scanTableCode={scanTableCode}
+      onPrintReceipt={(payload) => {
+        if (isActive()) return nativeBridge.printReceipt(payload);
+      }}
+      onNotify={(payload) => {
+        if (isActive()) return nativeBridge.notify(payload);
+      }}
+      onActionConfirmed={() => {
+        if (isActive()) void pulse("action").catch(() => undefined);
+      }}
+      staffContent={<div className="space-y-3">
+        {detectAppPlatform() === "capacitor" && <AttendancePanel
+          apiBaseUrl={apiBaseUrl} tenantSlug={organizationSlug} outletSlug={outletSlug}
+          outletId={outletId} serviceId={serviceInstanceId}
+        />}
+        {["owner", "admin", "manager"].includes(roleLabel) && <AttendanceReport
+          apiBaseUrl={apiBaseUrl} tenantSlug={organizationSlug} outletSlug={outletSlug}
+          outletId={outletId} serviceId={serviceInstanceId}
+        />}
+      </div>}
+    />
+    {scanning && <CameraDialog mode="qr" onClose={() => finishScan(null)} onCode={code => {
+      if (/^[A-Za-z0-9_-]{1,300}$/.test(code)) {
+        finishScan(code);
+        return;
+      }
+      try {
+        const url = new URL(code);
+        const route = url.pathname.split("/");
+        const valid = url.origin === new URL(apiBaseUrl).origin && route.length === 6 &&
+          route[1] === "t" && decodeURIComponent(route[2]) === organizationSlug &&
+          decodeURIComponent(route[3]) === outletSlug && route[4] === "m";
+        finishScan(valid ? decodeURIComponent(route[5]) : "invalid-qr");
+      } catch {
+        finishScan("invalid-qr");
+      }
+    }} />}
+  </>;
 }

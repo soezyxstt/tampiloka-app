@@ -25,7 +25,13 @@ function getRuntimeGlobal() {
   };
 }
 
-async function readNativeOAuthCallbacks(): Promise<string[]> {
+export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const tauri = getRuntimeGlobal().__TAURI_INTERNALS__;
+  if (!tauri) return Promise.reject(new Error("Fitur desktop tidak tersedia."));
+  return tauri.invoke<T>(command, args);
+}
+
+export async function readNativeOAuthCallbacks(): Promise<string[]> {
   const g = getRuntimeGlobal();
   if (detectAppPlatform() === "tauri") {
     return await g.__TAURI__?.deepLink?.getCurrent() ?? [];
@@ -35,7 +41,7 @@ async function readNativeOAuthCallbacks(): Promise<string[]> {
   return launch?.url ? [launch.url] : [];
 }
 
-async function subscribeToNativeOAuthCallbacks(
+export async function subscribeToNativeOAuthCallbacks(
   callback: (url: string) => void,
 ): Promise<() => void | Promise<void>> {
   const g = getRuntimeGlobal();
