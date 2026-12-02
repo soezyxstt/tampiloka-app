@@ -37,18 +37,19 @@ function CafeService({
   serviceInstanceId, apiBaseUrl, roleLabel,
 }: ActiveServiceProps) {
   const [scanning, setScanning] = useState(false);
-  const scan = useRef<((value: string | null) => void) | null>(null);
-  useEffect(() => () => scan.current?.(null), []);
+  const scan = useRef<{ resolve: (value: string | null) => void; reject: (error: Error) => void } | null>(null);
+  useEffect(() => () => scan.current?.resolve(null), []);
 
   const getAccessToken = useCallback(() => getAccessTokenForService(apiBaseUrl), [apiBaseUrl]);
   const scanTableCode = useCallback(() => {
-    scan.current?.(null);
+    scan.current?.resolve(null);
     setScanning(true);
-    return new Promise<string | null>(resolve => { scan.current = resolve; });
+    return new Promise<string | null>((resolve, reject) => { scan.current = { resolve, reject }; });
   }, []);
 
-  function finishScan(code: string | null) {
-    scan.current?.(code);
+  function finishScan(code: string | null, error?: Error) {
+    if (error) scan.current?.reject(error);
+    else scan.current?.resolve(code);
     scan.current = null;
     setScanning(false);
   }
@@ -79,12 +80,13 @@ function CafeService({
       try {
         const url = new URL(code);
         const route = url.pathname.split("/");
-        const valid = url.origin === new URL(apiBaseUrl).origin && route.length === 6 &&
+        const valid = url.origin === new URL(apiBaseUrl).origin && !url.username && !url.password && route.length === 6 &&
           route[1] === "t" && decodeURIComponent(route[2]) === organizationSlug &&
           decodeURIComponent(route[3]) === outletSlug && route[4] === "m";
-        finishScan(valid ? decodeURIComponent(route[5]) : "invalid-qr");
+        if (!valid) throw new Error();
+        finishScan(decodeURIComponent(route[5]));
       } catch {
-        finishScan("invalid-qr");
+        finishScan(null, new Error("QR meja tidak berlaku di outlet ini."));
       }
     }} />}
   </>;
