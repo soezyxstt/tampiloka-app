@@ -27,6 +27,10 @@ async function android() {
         xml = requireReplace(xml, /<\/manifest>/, `    <uses-permission android:name="${name}" />\n</manifest>`);
       }
     }
+    if (!xml.includes('android:name="firebase_messaging_auto_init_enabled"')) {
+      xml = requireReplace(xml, /<\/application>/,
+        '<meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />\n    </application>');
+    }
     return xml;
   });
   await edit("android/app/build.gradle", gradle => {
