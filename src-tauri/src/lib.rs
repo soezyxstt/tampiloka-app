@@ -1,11 +1,9 @@
 use keyring::Entry;
 use std::fs;
 use std::process::Command;
-use std::sync::Mutex;
+use tauri_plugin_opener::OpenerExt;
 
 const KEYRING_SERVICE: &str = "site.tampiloka.app";
-
-struct PendingDeepLink(Mutex<Option<String>>);
 
 fn keyring_entry(key: &str) -> Result<Entry, String> {
     Entry::new(KEYRING_SERVICE, key).map_err(|e| format!("KEYRING_INIT_FAILED: {e}"))
@@ -42,38 +40,20 @@ fn tampiloka_secure_remove(key: String) -> Result<(), String> {
     }
 }
 
-/// Returns any cold-start `tampiloka://auth/callback?...` URL passed when launching the app.
 #[tauri::command]
-fn tampiloka_consume_pending_deep_link(
-    state: tauri::State<'_, PendingDeepLink>,
-) -> Option<String> {
-    state.0.lock().ok().and_then(|mut guard| guard.take())
-}
-
-#[tauri::command]
-fn tampiloka_open_auth_browser(url: String) -> Result<(), String> {
-    if !url.starts_with("https://")
-        && !url.starts_with("http://127.0.0.1")
-        && !url.starts_with("http://localhost")
+fn tampiloka_open_auth_browser(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(|_| "INVALID_AUTH_URL".to_string())?;
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"));
+    if (parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback))
+        || parsed.path() != "/api/auth/oauth2/authorize"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
         return Err("INVALID_AUTH_URL".to_string());
     }
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(&url).status();
-    #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", &url]).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("xdg-open").arg(&url).status();
-
-    status
+    app.opener()
+        .open_url(url, None::<&str>)
         .map_err(|e| format!("OPEN_BROWSER_FAILED: {e}"))
-        .and_then(|s| {
-            if s.success() {
-                Ok(())
-            } else {
-                Err("OPEN_BROWSER_NONZERO_EXIT".to_string())
-            }
-        })
 }
 
 /// Formats receipt for 58mm (32 cols) or 80mm (48 cols) thermal/OS printers and propagates print failures explicitly.
@@ -177,17 +157,17 @@ fn tampiloka_notify(payload: serde_json::Value) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cold_start_deep_link = std::env::args()
-        .skip(1)
-        .find(|arg| arg.starts_with("tampiloka://"));
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| {}));
 
-    tauri::Builder::default()
-        .manage(PendingDeepLink(Mutex::new(cold_start_deep_link)))
+    builder
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             tampiloka_secure_get,
             tampiloka_secure_set,
             tampiloka_secure_remove,
-            tampiloka_consume_pending_deep_link,
             tampiloka_open_auth_browser,
             tampiloka_print_receipt,
             tampiloka_notify,

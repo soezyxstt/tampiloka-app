@@ -23,28 +23,52 @@ const OAUTH_STATE_KEY = "tampiloka.app.oauthState";
 const LAST_ACTIVE_KEY = "tampiloka.app.lastActive";
 
 export function getIdentityBaseUrl(): string {
-  const configured = import.meta.env?.VITE_IDENTITY_BASE_URL as
-    | string
-    | undefined;
-  return (configured && configured.trim()) || "http://127.0.0.1:8788";
+  const configured = import.meta.env.VITE_IDENTITY_BASE_URL as string | undefined;
+  const url = new URL(configured?.trim() || (
+    import.meta.env.DEV ? "http://127.0.0.1:8788" : "https://auth.tampiloka.site"
+  ));
+  const loopback = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (
+    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
+    url.username || url.password || url.pathname !== "/" || url.search || url.hash
+  ) {
+    throw new Error("OAUTH_INVALID_IDENTITY_ORIGIN");
+  }
+  return url.origin;
 }
 
 export function getOAuthClientId(): string {
+  if (nativeBridge.platform !== "web") {
+    return (import.meta.env?.VITE_NATIVE_OAUTH_CLIENT_ID as string | undefined)?.trim() ||
+      (import.meta.env.DEV ? "tampiloka-app" : "tampiloka-app-native");
+  }
   return (
-    (import.meta.env?.VITE_OAUTH_CLIENT_ID as string | undefined) ||
+    (import.meta.env?.VITE_OAUTH_CLIENT_ID as string | undefined)?.trim() ||
     "tampiloka-app"
   );
 }
 
 export function getOAuthRedirectUri(): string {
+  if (nativeBridge.platform !== "web") return "tampiloka://auth/callback";
   const configured = import.meta.env?.VITE_OAUTH_REDIRECT_URI as
     | string
     | undefined;
   if (configured?.trim()) return configured.trim();
-  if (nativeBridge.platform === "web" && typeof window !== "undefined") {
+  if (typeof window !== "undefined") {
     return `${window.location.origin}/auth/callback`;
   }
-  return "tampiloka://auth/callback";
+  throw new Error("OAUTH_REDIRECT_UNAVAILABLE");
+}
+
+export function isOAuthCallbackUrl(rawUrl: string, redirectUri: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.hash) return false;
+    url.search = "";
+    return url.href === redirectUri;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -89,15 +113,23 @@ export async function startPkceSystemBrowserLogin(options?: {
   await nativeBridge.setSecret(PKCE_VERIFIER_KEY, verifier);
   await nativeBridge.setSecret(OAUTH_STATE_KEY, state);
 
+  const identityBaseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   const authorizeUrl = buildAuthorizeUrl({
-    identityBaseUrl: options?.identityBaseUrl ?? getIdentityBaseUrl(),
+    identityBaseUrl,
+    resource: new URL(identityBaseUrl).origin,
     clientId: options?.clientId ?? getOAuthClientId(),
     redirectUri: options?.redirectUri ?? getOAuthRedirectUri(),
     codeChallenge: challenge,
     state,
   });
 
-  await nativeBridge.openAuthBrowser(authorizeUrl);
+  try {
+    await nativeBridge.openAuthBrowser(authorizeUrl);
+  } catch (error) {
+    await nativeBridge.removeSecret(OAUTH_STATE_KEY);
+    await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
+    throw error;
+  }
   return { authorizeUrl, state };
 }
 
@@ -110,11 +142,16 @@ export async function handleOAuthCallbackUrl(
     fetchImpl?: typeof fetch;
   },
 ): Promise<StoredTokenBundle> {
+  const redirectUri = options?.redirectUri ?? getOAuthRedirectUri();
+  if (!isOAuthCallbackUrl(callbackUrl, redirectUri)) {
+    throw new Error("OAUTH_UNEXPECTED_CALLBACK");
+  }
   const parsed = new URL(callbackUrl);
-  const oauthError = parsed.searchParams.get("error");
-  if (oauthError) {
-    const desc = parsed.searchParams.get("error_description") ?? oauthError;
-    throw new Error(`OAUTH_CALLBACK_ERROR: ${desc}`);
+  const identityBaseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
+  const resource = new URL(identityBaseUrl).origin;
+  const issuedBy = parsed.searchParams.get("iss");
+  if (issuedBy !== null && issuedBy !== resource) {
+    throw new Error("OAUTH_ISSUER_MISMATCH");
   }
 
   const code = parsed.searchParams.get("code");
@@ -122,21 +159,24 @@ export async function handleOAuthCallbackUrl(
   const expectedState = await nativeBridge.getSecret(OAUTH_STATE_KEY);
   const verifier = await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
 
-  await nativeBridge.removeSecret(OAUTH_STATE_KEY);
-  await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
-
   if (!returnedState || !expectedState || returnedState !== expectedState) {
     throw new Error("OAUTH_STATE_MISMATCH");
+  }
+  await nativeBridge.removeSecret(OAUTH_STATE_KEY);
+  await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
+  if (parsed.searchParams.has("error")) {
+    throw new Error("OAUTH_CALLBACK_ERROR");
   }
   if (!code || !verifier) {
     throw new Error("OAUTH_MISSING_CODE_OR_VERIFIER");
   }
 
   const json = await exchangeAuthorizationCode({
-    identityBaseUrl: options?.identityBaseUrl ?? getIdentityBaseUrl(),
+    identityBaseUrl,
+    resource,
     clientId: options?.clientId ?? getOAuthClientId(),
     code,
-    redirectUri: options?.redirectUri ?? getOAuthRedirectUri(),
+    redirectUri,
     codeVerifier: verifier,
     fetchImpl: options?.fetchImpl,
   });
@@ -164,13 +204,19 @@ async function readTokenBundle(): Promise<StoredTokenBundle | null> {
   }
 }
 
-export async function getValidAccessToken(options?: {
+type TokenRequestOptions = {
   identityBaseUrl?: string;
   clientId?: string;
   fetchImpl?: typeof fetch;
-}): Promise<string | null> {
+};
+
+let refreshInFlight: Promise<string | null> | null = null;
+let signOutInFlight: Promise<void> | null = null;
+
+export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
+  if (signOutInFlight) return null;
   const bundle = await readTokenBundle();
-  if (!bundle) return null;
+  if (!bundle || signOutInFlight) return null;
 
   const skewMs = 60_000;
   if (bundle.expiresAtMs - skewMs > Date.now()) {
@@ -182,15 +228,21 @@ export async function getValidAccessToken(options?: {
     return null;
   }
 
+  refreshInFlight ??= refreshAccessToken(bundle.refreshToken, options).finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
+}
+
+async function refreshAccessToken(refreshToken: string, options?: TokenRequestOptions): Promise<string | null> {
   const fetchFn = options?.fetchImpl ?? fetch;
-  const tokenUrl = new URL(
-    "/api/auth/oauth2/token",
-    options?.identityBaseUrl ?? getIdentityBaseUrl(),
-  );
+  const identityBaseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
+  const tokenUrl = new URL("/api/auth/oauth2/token", identityBaseUrl);
   const body = new URLSearchParams({
     grant_type: "refresh_token",
     client_id: options?.clientId ?? getOAuthClientId(),
-    refresh_token: bundle.refreshToken,
+    refresh_token: refreshToken,
+    resource: new URL(identityBaseUrl).origin,
   });
 
   const res = await fetchFn(tokenUrl.toString(), {
@@ -199,19 +251,21 @@ export async function getValidAccessToken(options?: {
     body: body.toString(),
   });
 
-  if (!res.ok) {
+  if (res.status === 400 || res.status === 401 || res.status === 403) {
     await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
     return null;
   }
+  if (!res.ok) throw new Error("OAUTH_REFRESH_FAILED");
 
   const json = (await res.json()) as {
     access_token: string;
     refresh_token?: string;
     expires_in?: number;
   };
+  if (!json.access_token) throw new Error("OAUTH_INVALID_TOKEN_RESPONSE");
   const rotated: StoredTokenBundle = {
     accessToken: json.access_token,
-    refreshToken: json.refresh_token ?? bundle.refreshToken,
+    refreshToken: json.refresh_token ?? refreshToken,
     expiresAtMs: Date.now() + (json.expires_in ?? 900) * 1000,
   };
   await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(rotated));
@@ -230,59 +284,60 @@ export async function getAccessTokenForService(
   return getValidAccessToken();
 }
 
-export async function signInEmailDirect(
-  email: string,
-  password: string,
-): Promise<void> {
-  const res = await fetch(`${getIdentityBaseUrl()}/api/auth/sign-in/email`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ email, password }),
-  });
-  if (!res.ok) {
-    throw new Error("Email atau kata sandi tidak valid.");
-  }
-}
-
 export async function fetchAppWorkspaces(): Promise<AppWorkspaceContext | null> {
   const token = await getValidAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.authorization = `Bearer ${token}`;
+  if (!token) return null;
 
   const res = await fetch(`${getIdentityBaseUrl()}/v1/me/workspaces`, {
-    headers,
-    credentials: "include",
+    headers: { authorization: `Bearer ${token}` },
+    credentials: "omit",
   });
   if (res.status === 401) return null;
   if (!res.ok) throw new Error(`Gagal memuat workspace (${res.status})`);
   return (await res.json()) as AppWorkspaceContext;
 }
 
-export async function clearAppSession(options?: {
-  identityBaseUrl?: string;
-  fetchImpl?: typeof fetch;
-}): Promise<void> {
+export function clearAppSession(options?: TokenRequestOptions): Promise<void> {
+  signOutInFlight ??= closeAppSession(options).finally(() => {
+    signOutInFlight = null;
+  });
+  return signOutInFlight;
+}
+
+async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
   const fetchFn = options?.fetchImpl ?? fetch;
   const baseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
+  await refreshInFlight?.catch(() => undefined);
   const bundle = await readTokenBundle();
 
   await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
   await nativeBridge.removeSecret(PKCE_VERIFIER_KEY);
   await nativeBridge.removeSecret(OAUTH_STATE_KEY);
 
-  if (bundle?.refreshToken) {
-    await fetchFn(`${baseUrl}/api/auth/oauth2/revoke`, {
+  const requests: Promise<Response>[] = [];
+  if (bundle) {
+    requests.push(fetchFn(`${baseUrl}/api/auth/oauth2/revoke`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ token: bundle.refreshToken }).toString(),
-    }).catch(() => undefined);
+      body: new URLSearchParams({
+        client_id: options?.clientId ?? getOAuthClientId(),
+        token: bundle.refreshToken ?? bundle.accessToken,
+        token_type_hint: bundle.refreshToken ? "refresh_token" : "access_token",
+      }).toString(),
+    }));
   }
-
-  await fetchFn(`${baseUrl}/api/auth/sign-out`, {
-    method: "POST",
-    credentials: "include",
-  }).catch(() => undefined);
+  if (nativeBridge.platform === "web") {
+    requests.push(fetchFn(`${baseUrl}/api/auth/sign-out`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: "{}",
+    }));
+  }
+  const results = await Promise.allSettled(requests);
+  if (results.some((result) => result.status === "rejected" || !result.value.ok)) {
+    throw new Error("OAUTH_SIGN_OUT_INCOMPLETE");
+  }
 }
 
 export function loadLastActiveSelection(): {

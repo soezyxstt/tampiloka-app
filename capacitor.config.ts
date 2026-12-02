@@ -6,6 +6,8 @@ const config = {
   appId: "site.tampiloka.app",
   appName: "Tampiloka",
   webDir: "dist",
+  android: { path: "native/android" },
+  ios: { path: "native/ios" },
   plugins: {
     PushNotifications: {
       presentationOptions: ["badge", "sound", "alert"],
