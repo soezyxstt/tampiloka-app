@@ -20,6 +20,8 @@ import { unregisterMobileOrders } from "./lib/order-notifications";
 import { SignedInWorkspace } from "./components/SignedInWorkspace";
 import { authenticateDeviceOwner, clearBiometricUnlock, lockOptedInSession, markDeviceSessionUnlocked } from "./lib/device";
 
+const signInFailed = "Proses masuk gagal. Coba masuk lagi.";
+
 export function App() {
   const platform = detectAppPlatform();
   const [ctx, setCtx] = useState<AppWorkspaceContext | null>(null);
@@ -32,7 +34,7 @@ export function App() {
   const workspaceLoad = useRef<AbortController | null>(null);
   const workspaceScope = useRef(0);
   const loginAttempt = useRef<Promise<boolean | null> | null>(null);
-  const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
+  const callback = useRef<{ url: string; done: Promise<boolean> } | null>(null);
   const scope = workspaceScope.current;
   const isScopeCurrent = useCallback(() => scope === workspaceScope.current, [scope]);
 
@@ -44,7 +46,7 @@ export function App() {
     return request;
   }, []);
 
-  const load = useCallback(async (request = beginWorkspaceLoad()) => {
+  const load = useCallback(async (missingSessionError?: string, request = beginWorkspaceLoad()) => {
     setLoading(true);
     setError(null);
     setCtx(null);
@@ -52,6 +54,7 @@ export function App() {
       const data = await fetchAppWorkspaces(request.signal);
       if (request.signal.aborted) return;
       setCtx(data);
+      if (!data && missingSessionError) setError(missingSessionError);
     } catch (err) {
       if (!request.signal.aborted) setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
     } finally {
@@ -79,7 +82,7 @@ export function App() {
     return loginAttempt.current;
   }, []);
 
-  const receiveCallback = useCallback((url: string) => {
+  const receiveCallback = useCallback((url: string, duringStartup = false) => {
     if (callback.current?.url === url) return callback.current.done;
     const request = beginWorkspaceLoad();
     const done = (async () => {
@@ -89,12 +92,14 @@ export function App() {
         markDeviceSessionUnlocked();
         setLocked(false);
         await dismissNativeAuthBrowser().catch(() => undefined);
-        if (!request.signal.aborted) await load(request);
+        if (!request.signal.aborted) await load(undefined, request);
+        return true;
       } catch {
-        if (!request.signal.aborted) {
-          setError("Proses masuk gagal. Coba masuk lagi.");
+        if (!duringStartup && !request.signal.aborted) {
+          setError(signInFailed);
           setLoading(false);
         }
+        return false;
       }
     })();
     callback.current = { url, done };
@@ -113,7 +118,7 @@ export function App() {
         const failed = new URL(url).searchParams.has("error");
         window.history.replaceState({}, "", "/");
         setLoading(false);
-        if (failed) setError("Proses masuk gagal. Coba masuk lagi.");
+        if (failed) setError(signInFailed);
         else void startLogin();
       } else {
         void load();
@@ -131,19 +136,23 @@ export function App() {
         });
       }
       if (isOAuthCallbackUrl(url, redirectUri)) {
-        void receiveCallback(url);
-        return true;
+        return receiveCallback(url, !initialized.current);
       }
     }, !initialized.current);
     void listener.ready.then(async (handledLaunchLink) => {
       if (cancelled || initialized.current) return;
       initialized.current = true;
-      if (!handledLaunchLink && !callback.current && !loginAttempt.current) {
-        if (await lockOptedInSession()) {
-          setLocked(true);
-          setLoading(false);
-        } else await load();
-      }
+      const launchCallback = callback.current;
+      // A rejected callback can fall back to saved-session startup, including the biometric gate.
+      if (launchCallback ? await launchCallback.done : handledLaunchLink || loginAttempt.current) return;
+      const canRestoreSession = () => !cancelled && callback.current === launchCallback;
+      if (!canRestoreSession()) return;
+      const needsUnlock = await lockOptedInSession(canRestoreSession);
+      if (!canRestoreSession()) return;
+      if (needsUnlock) {
+        setLocked(true);
+        setLoading(false);
+      } else await load(launchCallback ? signInFailed : undefined);
     }).catch(() => {
       if (cancelled) return;
       setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");

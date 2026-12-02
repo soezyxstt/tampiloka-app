@@ -11,8 +11,12 @@ const server = await createServer({
 });
 const storage = new Map();
 const browserOpens = [];
+const retryUrl = "tampiloka://auth/start";
+let launchUrl = retryUrl;
 let startupLinks = 0;
 let biometricPrompts = 0;
+let tokenReads = 0;
+let tokenExchanges = 0;
 let workspaceRequests = 0;
 let browser;
 
@@ -31,13 +35,14 @@ try {
     switch (`${plugin}.${method}`) {
       case "App.getLaunchUrl":
         startupLinks++;
-        return { url: "tampiloka://auth/start" };
+        return { url: launchUrl };
       case "Browser.open":
         browserOpens.push(options.url);
         return;
       case "Browser.close": return;
       case "SecureStoragePlugin.getPlatform": return { value: "android" };
       case "SecureStoragePlugin.get":
+        if (options.key === "tampiloka.app.tokenBundle") tokenReads++;
         if (!storage.has(options.key)) throw new Error("Item with given key does not exist");
         return { value: storage.get(options.key) };
       case "SecureStoragePlugin.set":
@@ -88,10 +93,13 @@ try {
     "access-control-allow-headers": "authorization, content-type",
     "access-control-allow-methods": "GET, POST, OPTIONS",
   };
-  await page.route(`${identity}/api/auth/oauth2/token`, route => route.fulfill({
-    headers: cors,
-    json: { access_token: "fixture-saved-access", refresh_token: "fixture-saved-refresh", expires_in: 900 },
-  }));
+  await page.route(`${identity}/api/auth/oauth2/token`, route => {
+    if (route.request().method() === "POST") tokenExchanges++;
+    return route.fulfill({
+      headers: cors,
+      json: { access_token: "fixture-saved-access", refresh_token: "fixture-saved-refresh", expires_in: 900 },
+    });
+  });
   await page.route(`${identity}/v1/me/workspaces`, route => {
     if (route.request().method() !== "OPTIONS") {
       assert.equal(route.request().headers().authorization, "Bearer fixture-saved-access");
@@ -125,14 +133,48 @@ try {
   assert.equal(browserOpens.length, 1, "the replay must not open the system browser again");
   assert.equal(workspaceRequests, 1, "startup must not use the saved bearer before unlock");
   assert.equal(await page.getByText("Akun uji", { exact: true }).count(), 0);
-  if (process.env.COLD_REPLAY_SCREENSHOT) await page.screenshot({ path: process.env.COLD_REPLAY_SCREENSHOT });
   await unlock.click();
   await page.getByText("Akun uji", { exact: true }).waitFor({ timeout: 10_000 });
   assert.equal(biometricPrompts, 2);
   assert.equal(workspaceRequests, 2);
   assert.equal(browserOpens.length, 1);
+  assert.equal(tokenExchanges, 1);
+
+  launchUrl = callback;
+  const readsBeforeReplay = tokenReads;
+  await page.reload();
+  await unlock.waitFor({ timeout: 10_000 });
+  assert.equal(startupLinks, 3);
+  assert.equal(tokenExchanges, 1, "a completed callback must not trigger another exchange");
+  assert.equal(tokenReads, readsBeforeReplay, "the saved token must not even be read before unlock");
+  assert.equal(workspaceRequests, 2);
+  assert.equal(browserOpens.length, 1);
+  assert.equal(await page.getByRole("alert").count(), 0);
+  if (process.env.COLD_REPLAY_SCREENSHOT) await page.screenshot({ path: process.env.COLD_REPLAY_SCREENSHOT });
+  await unlock.click();
+  await page.getByText("Akun uji", { exact: true }).waitFor({ timeout: 10_000 });
+  assert.equal(biometricPrompts, 3);
+  assert.equal(workspaceRequests, 3);
+  assert.equal(tokenExchanges, 1);
+
+  storage.clear();
+  launchUrl = retryUrl;
+  await page.reload();
+  const signIn = page.getByRole("button", { name: "Masuk", exact: true });
+  await signIn.waitFor({ timeout: 10_000 });
+  assert.equal(browserOpens.length, 2);
+  const newState = new URL(browserOpens[1]).searchParams.get("state");
+  assert.ok(newState && newState !== state);
+  launchUrl = `tampiloka://auth/callback?error=access_denied&state=${encodeURIComponent(newState)}`;
+  await page.reload();
+  await page.getByRole("alert").filter({ hasText: "Proses masuk gagal. Coba masuk lagi." }).waitFor({ timeout: 10_000 });
+  assert.equal(await signIn.isEnabled(), true);
+  assert.equal(await unlock.count(), 0);
+  assert.equal(startupLinks, 5);
+  assert.equal(tokenExchanges, 1);
+  assert.equal(workspaceRequests, 3);
   assert.deepEqual(pageErrors, []);
-  console.log("Cold document reload suppresses the native retry, locks the saved session, and restores it after biometric unlock.");
+  console.log("Native cold reload suppresses a duplicate retry and completed callback, restores a saved session after biometric unlock, and shows genuine sign-in failure.");
 } finally {
   await browser?.close();
   await server.close();
