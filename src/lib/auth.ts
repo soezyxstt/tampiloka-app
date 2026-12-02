@@ -384,13 +384,14 @@ export async function getAccessTokenForService(
   return getValidAccessToken();
 }
 
-export async function fetchAppWorkspaces(): Promise<AppWorkspaceContext | null> {
+export async function fetchAppWorkspaces(signal?: AbortSignal): Promise<AppWorkspaceContext | null> {
   const token = await getValidAccessToken();
   if (!token) return null;
 
   const res = await fetch(`${getIdentityBaseUrl()}/v1/me/workspaces`, {
     headers: { authorization: `Bearer ${token}` },
     credentials: "omit",
+    signal,
   });
   if (res.status === 401) return null;
   if (!res.ok) throw new Error(`Gagal memuat workspace (${res.status})`);
@@ -453,32 +454,24 @@ async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
   }
 }
 
-export function loadLastActiveSelection(): {
+export type ActiveWorkspaceSelection = {
   organizationId: string;
   outletId?: string;
   serviceId?: string;
-} | null {
+};
+
+export function loadLastActiveSelection(userId: string): ActiveWorkspaceSelection | null {
   try {
-    const raw = localStorage.getItem(LAST_ACTIVE_KEY);
-    return raw
-      ? (JSON.parse(raw) as {
-          organizationId: string;
-          outletId?: string;
-          serviceId?: string;
-        })
-      : null;
+    const raw = localStorage.getItem(`${LAST_ACTIVE_KEY}.${userId}`);
+    return raw ? (JSON.parse(raw) as ActiveWorkspaceSelection) : null;
   } catch {
     return null;
   }
 }
 
-export function saveLastActiveSelection(sel: {
-  organizationId: string;
-  outletId?: string;
-  serviceId?: string;
-}): void {
+export function saveLastActiveSelection(userId: string, selection: ActiveWorkspaceSelection): void {
   try {
-    localStorage.setItem(LAST_ACTIVE_KEY, JSON.stringify(sel));
+    localStorage.setItem(`${LAST_ACTIVE_KEY}.${userId}`, JSON.stringify(selection));
   } catch {
     // ignore UI preference storage error
   }

@@ -11,6 +11,7 @@ import {
   restartPkceFromNativeLink,
   saveLastActiveSelection,
   startPkceSystemBrowserLogin,
+  type ActiveWorkspaceSelection,
   type AppWorkspaceContext,
 } from "./lib/auth";
 import {
@@ -19,6 +20,7 @@ import {
   isNativeOAuthRetryUrl,
   watchNativeOAuthLinks,
 } from "./lib/bridge";
+import { resolveWorkspaceSelection } from "./lib/workspace-selection";
 import { ServiceWorkspaceHost } from "./modules/registry";
 
 export function App() {
@@ -28,35 +30,34 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
-  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<ActiveWorkspaceSelection | null>(null);
   const initialized = useRef(false);
+  const workspaceLoad = useRef<AbortController | null>(null);
   const loginAttempt = useRef<Promise<boolean | null> | null>(null);
   const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
 
-  const load = useCallback(async () => {
+  const beginWorkspaceLoad = useCallback(() => {
+    workspaceLoad.current?.abort();
+    const request = new AbortController();
+    workspaceLoad.current = request;
+    return request;
+  }, []);
+
+  const load = useCallback(async (request = beginWorkspaceLoad()) => {
     setLoading(true);
     setError(null);
+    setCtx(null);
     try {
-      const data = await fetchAppWorkspaces();
+      const data = await fetchAppWorkspaces(request.signal);
+      if (request.signal.aborted) return;
+      setSelection(data ? loadLastActiveSelection(data.user.id) : null);
       setCtx(data);
-      if (data && data.workspaces.length > 0) {
-        const last = loadLastActiveSelection();
-        const matched =
-          data.workspaces.find((w) => w.organization.id === last?.organizationId) ??
-          data.workspaces[0]!;
-        setSelectedOrgId(matched.organization.id);
-        setSelectedServiceId(
-          matched.services.find((service) => service.id === last?.serviceId)?.id ??
-            matched.services[0]?.id ?? null,
-        );
-      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
+      if (!request.signal.aborted) setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
     } finally {
-      setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [beginWorkspaceLoad]);
 
   const startLogin = useCallback((retryInNativeBrowser = false) => {
     if (loginAttempt.current) return loginAttempt.current;
@@ -80,31 +81,38 @@ export function App() {
 
   const receiveCallback = useCallback((url: string) => {
     if (callback.current?.url === url) return callback.current.done;
+    const request = beginWorkspaceLoad();
     const done = (async () => {
       setLoading(true);
       try {
         await handleOAuthCallbackUrl(url);
         await dismissNativeAuthBrowser().catch(() => undefined);
-        await load();
+        if (!request.signal.aborted) await load(request);
       } catch {
-        setError("Proses masuk gagal. Coba masuk lagi.");
-        setLoading(false);
+        if (!request.signal.aborted) {
+          setError("Proses masuk gagal. Coba masuk lagi.");
+          setLoading(false);
+        }
       }
     })();
     callback.current = { url, done };
     return done;
-  }, [load]);
+  }, [beginWorkspaceLoad, load]);
 
   async function signOut() {
+    workspaceLoad.current?.abort();
     setError(null);
+    setLoading(false);
     setSigningOut(true);
     try {
       await clearAppSession();
+      setSelection(null);
       setCtx(null);
     } catch (error) {
       if (error instanceof LocalSessionRemovalError) {
         setError("Penghapusan sesi di perangkat ini belum terkonfirmasi. Coba keluar lagi.");
       } else {
+        setSelection(null);
         setCtx(null);
         setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
       }
@@ -198,14 +206,14 @@ export function App() {
     );
   }
 
-  const activeWs =
-    ctx.workspaces.find((w) => w.organization.id === selectedOrgId) ??
-    ctx.workspaces[0] ??
-    null;
-  const activeSvc =
-    activeWs?.services.find((s) => s.id === selectedServiceId) ??
-    activeWs?.services[0] ??
-    null;
+  const { businesses, workspace: activeWs, services, service: activeSvc, outlet: activeOutlet } =
+    resolveWorkspaceSelection(ctx, selection);
+  const userId = ctx.user.id;
+
+  function select(next: ActiveWorkspaceSelection) {
+    setSelection(next);
+    saveLastActiveSelection(userId, next);
+  }
 
   return (
     <div className="min-h-screen bg-stone-50">
@@ -237,19 +245,17 @@ export function App() {
             {error}
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-2">
-          {ctx.workspaces.map((ws) => (
+        <div role="group" aria-label="Bisnis" className="flex flex-wrap items-center gap-2">
+          {businesses.map((ws) => (
             <button
               key={ws.organization.id}
               type="button"
+              disabled={signingOut}
+              aria-pressed={activeWs?.organization.id === ws.organization.id}
               onClick={() => {
-                setSelectedOrgId(ws.organization.id);
-                const firstSvc = ws.services[0]?.id ?? null;
-                setSelectedServiceId(firstSvc);
-                saveLastActiveSelection({
-                  organizationId: ws.organization.id,
-                  serviceId: firstSvc ?? undefined,
-                });
+                if (activeWs?.organization.id !== ws.organization.id) {
+                  select({ organizationId: ws.organization.id });
+                }
               }}
               className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold transition ${
                 activeWs?.organization.id === ws.organization.id
@@ -262,19 +268,57 @@ export function App() {
           ))}
         </div>
 
-        {activeWs && activeSvc ? (
+        {activeWs && services.length > 1 && (
+          <label className="block max-w-xs text-sm font-medium text-zinc-700">
+            Layanan
+            <select
+              className="mt-1 block min-h-11 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm"
+              value={activeSvc?.id ?? ""}
+              disabled={signingOut}
+              onChange={(event) => {
+                const service = services.find((entry) => entry.id === event.target.value);
+                if (service) select({ organizationId: activeWs.organization.id, serviceId: service.id });
+              }}
+            >
+              <option value="" disabled>Pilih layanan</option>
+              {services.map((service) => <option key={service.id} value={service.id}>{service.label}</option>)}
+            </select>
+          </label>
+        )}
+
+        {activeWs && activeSvc && activeSvc.outlets.length > 1 && (
+          <label className="block max-w-xs text-sm font-medium text-zinc-700">
+            Outlet
+            <select
+              className="mt-1 block min-h-11 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm"
+              value={activeOutlet?.id ?? ""}
+              disabled={signingOut}
+              onChange={(event) => {
+                const outlet = activeSvc.outlets.find((entry) => entry.id === event.target.value);
+                if (outlet) select({ organizationId: activeWs.organization.id, serviceId: activeSvc.id, outletId: outlet.id });
+              }}
+            >
+              <option value="" disabled>Pilih outlet</option>
+              {activeSvc.outlets.map((outlet) => <option key={outlet.id} value={outlet.id}>{outlet.name}</option>)}
+            </select>
+          </label>
+        )}
+
+        {!signingOut && activeWs && activeSvc && activeOutlet && (
           <ServiceWorkspaceHost
+            key={JSON.stringify([userId, activeWs.organization.id, activeSvc.id, activeOutlet.id])}
             organizationName={activeWs.organization.name}
-            outletId={activeWs.outlets[0]?.id}
-            outletSlug={activeWs.outlets[0]?.slug ?? "utama"}
-            outletName={activeWs.outlets[0]?.name ?? "Outlet Utama"}
+            outletId={activeOutlet.id}
+            outletSlug={activeOutlet.slug}
+            outletName={activeOutlet.name}
             serviceInstanceId={activeSvc.id}
             serviceType={activeSvc.serviceType}
             serviceLabel={activeSvc.label}
             apiBaseUrl={activeSvc.baseUrl}
-            roleLabel={activeWs.primaryRole}
+            roleLabel={activeOutlet.role}
           />
-        ) : (
+        )}
+        {!signingOut && (businesses.length === 0 || (activeWs && services.length === 0)) && (
           <div className="rounded-2xl border border-dashed border-zinc-300 bg-white p-8 text-center text-sm text-zinc-500">
             Belum ada layanan aktif yang terhubung ke bisnis ini.
           </div>
