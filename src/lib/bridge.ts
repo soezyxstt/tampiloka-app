@@ -1,3 +1,5 @@
+import { printBrowserReceipt } from "./print-receipt";
+
 export type AppPlatform = "web" | "capacitor" | "tauri";
 
 interface TauriInternals {
@@ -23,6 +25,12 @@ function getRuntimeGlobal() {
     __TAURI__?: { deepLink?: NativeDeepLinks };
     Capacitor?: CapacitorGlobal;
   };
+}
+
+export function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const tauri = getRuntimeGlobal().__TAURI_INTERNALS__;
+  if (!tauri) return Promise.reject(new Error("Fitur desktop tidak tersedia."));
+  return tauri.invoke<T>(command, args);
 }
 
 async function readNativeOAuthCallbacks(): Promise<string[]> {
@@ -106,7 +114,8 @@ async function capacitorSecureStorage() {
   if (value !== "android" && value !== "ios") {
     throw new Error("SECURE_STORAGE_UNAVAILABLE");
   }
-  return SecureStoragePlugin;
+  // Capacitor proxies expose a synthetic `then` method. Keep it out of promise resolution.
+  return { plugin: SecureStoragePlugin };
 }
 
 function isMissingCapacitorSecret(error: unknown): boolean {
@@ -168,7 +177,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         try {
           return (await plugin.get({ key })).value;
         } catch (error) {
@@ -201,7 +210,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         const stored = await plugin.set({ key, value });
         if (!stored.value) throw new Error("SECURE_STORAGE_WRITE_FAILED");
         return;
@@ -223,7 +232,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         try {
           const removed = await plugin.remove({ key });
           if (!removed.value) throw new Error("SECURE_STORAGE_REMOVE_FAILED");
@@ -268,7 +277,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
         await printer.printReceipt(payload);
         return;
       }
-      window.print();
+      printBrowserReceipt(payload);
     },
 
     async notify(payload: { title: string; body: string }): Promise<void> {

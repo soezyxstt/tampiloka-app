@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Building2, LogOut } from "lucide-react";
 import {
   clearAppSession,
   fetchAppWorkspaces,
@@ -7,9 +6,7 @@ import {
   handleOAuthCallbackUrl,
   isOAuthCallbackUrl,
   LocalSessionRemovalError,
-  loadLastActiveSelection,
   restartPkceFromNativeLink,
-  saveLastActiveSelection,
   startPkceSystemBrowserLogin,
   type AppWorkspaceContext,
 } from "./lib/auth";
@@ -19,7 +16,11 @@ import {
   isNativeOAuthRetryUrl,
   watchNativeOAuthLinks,
 } from "./lib/bridge";
-import { ServiceWorkspaceHost } from "./modules/registry";
+import { unregisterMobileOrders } from "./lib/order-notifications";
+import { SignedInWorkspace } from "./components/SignedInWorkspace";
+import { authenticateDeviceOwner, clearBiometricUnlock, lockOptedInSession, markDeviceSessionUnlocked } from "./lib/device";
+
+const signInFailed = "Proses masuk gagal. Coba masuk lagi.";
 
 export function App() {
   const platform = detectAppPlatform();
@@ -27,34 +28,27 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [locked, setLocked] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
-  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
   const initialized = useRef(false);
+  const workspaceLoad = useRef(0);
   const loginAttempt = useRef<Promise<boolean | null> | null>(null);
-  const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
+  const callback = useRef<{ url: string; done: Promise<boolean> } | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (missingSessionError?: string) => {
+    const attempt = ++workspaceLoad.current;
     setLoading(true);
     setError(null);
     try {
       const data = await fetchAppWorkspaces();
-      setCtx(data);
-      if (data && data.workspaces.length > 0) {
-        const last = loadLastActiveSelection();
-        const matched =
-          data.workspaces.find((w) => w.organization.id === last?.organizationId) ??
-          data.workspaces[0]!;
-        setSelectedOrgId(matched.organization.id);
-        setSelectedServiceId(
-          matched.services.find((service) => service.id === last?.serviceId)?.id ??
-            matched.services[0]?.id ?? null,
-        );
+      if (attempt === workspaceLoad.current) {
+        setCtx(data);
+        if (!data && missingSessionError) setError(missingSessionError);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
+      if (attempt === workspaceLoad.current) setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
     } finally {
-      setLoading(false);
+      if (attempt === workspaceLoad.current) setLoading(false);
     }
   }, []);
 
@@ -78,40 +72,28 @@ export function App() {
     return loginAttempt.current;
   }, []);
 
-  const receiveCallback = useCallback((url: string) => {
+  const receiveCallback = useCallback((url: string, duringStartup = false) => {
     if (callback.current?.url === url) return callback.current.done;
     const done = (async () => {
       setLoading(true);
       try {
         await handleOAuthCallbackUrl(url);
+        markDeviceSessionUnlocked();
+        setLocked(false);
         await dismissNativeAuthBrowser().catch(() => undefined);
         await load();
+        return true;
       } catch {
-        setError("Proses masuk gagal. Coba masuk lagi.");
-        setLoading(false);
+        if (!duringStartup) {
+          setError(signInFailed);
+          setLoading(false);
+        }
+        return false;
       }
     })();
     callback.current = { url, done };
     return done;
   }, [load]);
-
-  async function signOut() {
-    setError(null);
-    setSigningOut(true);
-    try {
-      await clearAppSession();
-      setCtx(null);
-    } catch (error) {
-      if (error instanceof LocalSessionRemovalError) {
-        setError("Penghapusan sesi di perangkat ini belum terkonfirmasi. Coba keluar lagi.");
-      } else {
-        setCtx(null);
-        setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
-      }
-    } finally {
-      setSigningOut(false);
-    }
-  }
 
   useEffect(() => {
     if (platform === "web") {
@@ -125,7 +107,7 @@ export function App() {
         const failed = new URL(url).searchParams.has("error");
         window.history.replaceState({}, "", "/");
         setLoading(false);
-        if (failed) setError("Proses masuk gagal. Coba masuk lagi.");
+        if (failed) setError(signInFailed);
         else void startLogin();
       } else {
         void load();
@@ -143,14 +125,23 @@ export function App() {
         });
       }
       if (isOAuthCallbackUrl(url, redirectUri)) {
-        void receiveCallback(url);
-        return true;
+        return receiveCallback(url, !initialized.current);
       }
     }, !initialized.current);
     void listener.ready.then(async (handledLaunchLink) => {
       if (cancelled || initialized.current) return;
       initialized.current = true;
-      if (!handledLaunchLink && !callback.current && !loginAttempt.current) await load();
+      const launchCallback = callback.current;
+      // A rejected callback can fall back to saved-session startup, including the biometric gate.
+      if (launchCallback ? await launchCallback.done : handledLaunchLink || loginAttempt.current) return;
+      const canRestoreSession = () => !cancelled && callback.current === launchCallback;
+      if (!canRestoreSession()) return;
+      const needsUnlock = await lockOptedInSession(canRestoreSession);
+      if (!canRestoreSession()) return;
+      if (needsUnlock) {
+        setLocked(true);
+        setLoading(false);
+      } else await load(launchCallback ? signInFailed : undefined);
     }).catch(() => {
       if (cancelled) return;
       setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");
@@ -162,6 +153,45 @@ export function App() {
     };
   }, [load, platform, receiveCallback, startLogin]);
 
+  async function closeSession() {
+    workspaceLoad.current++;
+    setError(null);
+    setSigningOut(true);
+    try {
+      let push = true;
+      await clearAppSession({ onDisconnectDevice: async deregister => {
+        push = await unregisterMobileOrders(deregister).then(() => true, () => false);
+      } });
+      if (!push) setError("Sesi ditutup. Penghentian notifikasi perangkat belum dapat dikonfirmasi.");
+    } catch (failure) {
+      if (failure instanceof LocalSessionRemovalError) {
+        setError("Penghapusan sesi di perangkat ini belum terkonfirmasi. Coba keluar lagi.");
+        return;
+      }
+      setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
+    } finally {
+      setSigningOut(false);
+    }
+    await clearBiometricUnlock().catch(() => undefined);
+    setLocked(false);
+    setCtx(null);
+  }
+
+  async function unlockSession() {
+    setStarting(true);
+    setError(null);
+    try {
+      await authenticateDeviceOwner();
+      markDeviceSessionUnlocked();
+      setLocked(false);
+      await load();
+    } catch {
+      setError("Perangkat belum membuka ruang kerja.");
+    } finally {
+      setStarting(false);
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
@@ -170,7 +200,7 @@ export function App() {
     );
   }
 
-  if (!ctx) {
+  if (!ctx || locked) {
     return (
       <div className="flex min-h-screen items-center justify-center px-4 py-12">
         <div className="w-full max-w-md rounded-3xl border border-zinc-200 bg-white p-8 shadow-sm">
@@ -187,99 +217,24 @@ export function App() {
 
           <button
             type="button"
-            disabled={starting}
-            onClick={() => void startLogin()}
+            disabled={starting || signingOut}
+            onClick={() => void (locked ? unlockSession() : startLogin())}
             className="mt-5 flex w-full items-center justify-center rounded-full bg-zinc-900 px-4 py-3 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
           >
-            {starting ? "Membuka halaman masuk…" : "Masuk"}
+            {starting ? "Mohon tunggu…" : locked ? "Buka dengan biometrik" : "Masuk"}
           </button>
+          {locked && <button type="button" disabled={starting || signingOut} onClick={() => void closeSession()}
+            className="mt-3 min-h-10 w-full rounded-full border px-4 text-sm">Akhiri sesi di perangkat ini</button>}
         </div>
       </div>
     );
   }
 
-  const activeWs =
-    ctx.workspaces.find((w) => w.organization.id === selectedOrgId) ??
-    ctx.workspaces[0] ??
-    null;
-  const activeSvc =
-    activeWs?.services.find((s) => s.id === selectedServiceId) ??
-    activeWs?.services[0] ??
-    null;
-
-  return (
-    <div className="min-h-screen bg-stone-50">
-      <header className="border-b border-zinc-200 bg-white">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <span className="text-lg font-bold tracking-tight">tampiloka.</span>
-            <span className="rounded-full bg-zinc-100 px-2.5 py-0.5 text-xs font-medium text-zinc-600 uppercase">
-              {platform}
-            </span>
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-zinc-500">{ctx.user.name}</span>
-            <button
-              type="button"
-              disabled={signingOut}
-              onClick={() => void signOut()}
-              className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
-            >
-              <LogOut className="h-3.5 w-3.5" /> {signingOut ? "Sedang keluar…" : "Keluar"}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-4xl space-y-6 px-5 py-6">
-        {error && (
-          <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          {ctx.workspaces.map((ws) => (
-            <button
-              key={ws.organization.id}
-              type="button"
-              onClick={() => {
-                setSelectedOrgId(ws.organization.id);
-                const firstSvc = ws.services[0]?.id ?? null;
-                setSelectedServiceId(firstSvc);
-                saveLastActiveSelection({
-                  organizationId: ws.organization.id,
-                  serviceId: firstSvc ?? undefined,
-                });
-              }}
-              className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold transition ${
-                activeWs?.organization.id === ws.organization.id
-                  ? "bg-zinc-900 text-white"
-                  : "border border-zinc-200 bg-white text-zinc-700 hover:border-zinc-400"
-              }`}
-            >
-              <Building2 className="h-3.5 w-3.5" /> {ws.organization.name}
-            </button>
-          ))}
-        </div>
-
-        {activeWs && activeSvc ? (
-          <ServiceWorkspaceHost
-            organizationName={activeWs.organization.name}
-            outletId={activeWs.outlets[0]?.id}
-            outletSlug={activeWs.outlets[0]?.slug ?? "utama"}
-            outletName={activeWs.outlets[0]?.name ?? "Outlet Utama"}
-            serviceInstanceId={activeSvc.id}
-            serviceType={activeSvc.serviceType}
-            serviceLabel={activeSvc.label}
-            apiBaseUrl={activeSvc.baseUrl}
-            roleLabel={activeWs.primaryRole}
-          />
-        ) : (
-          <div className="rounded-2xl border border-dashed border-zinc-300 bg-white p-8 text-center text-sm text-zinc-500">
-            Belum ada layanan aktif yang terhubung ke bisnis ini.
-          </div>
-        )}
-      </main>
-    </div>
-  );
+  return <SignedInWorkspace context={ctx} error={error} signingOut={signingOut} onSignOut={closeSession} onLock={async () => {
+    if (!await lockOptedInSession()) return false;
+    workspaceLoad.current++;
+    setCtx(null);
+    setLocked(true);
+    return true;
+  }} />;
 }

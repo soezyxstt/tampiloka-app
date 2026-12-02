@@ -181,6 +181,9 @@ importers:
 
   .:
     dependencies:
+      '@aparajita/capacitor-biometric-auth':
+        specifier: 9.1.2
+        version: 9.1.2
       '@capacitor/app':
         specifier: 8.1.2
         version: 8.1.2(@capacitor/core@8.3.7)
@@ -190,6 +193,15 @@ importers:
       '@capacitor/core':
         specifier: 8.3.7
         version: 8.3.7
+      '@capacitor/device':
+        specifier: 8.0.3
+        version: 8.0.3(@capacitor/core@8.3.7)
+      '@capacitor/haptics':
+        specifier: 8.0.2
+        version: 8.0.2(@capacitor/core@8.3.7)
+      '@capacitor/push-notifications':
+        specifier: 8.1.3
+        version: 8.1.3(@capacitor/core@8.3.7)
       '@tampiloka/auth-sdk':
         specifier: file:../tampiloka-core/packages/auth-sdk
         version: file:../tampiloka-core/packages/auth-sdk
@@ -199,9 +211,15 @@ importers:
       '@tampiloka/contracts':
         specifier: file:../tampiloka-core/packages/contracts
         version: file:../tampiloka-core/packages/contracts
+      '@tampiloka/native-bridge':
+        specifier: file:../tampiloka-core/packages/native-bridge
+        version: file:../tampiloka-core/packages/native-bridge
       capacitor-secure-storage-plugin:
         specifier: 0.14.2
         version: 0.14.2(patch_hash=322c1a3e1bfe7df1ce967b186181a3e0d48da38bc86fb97a6233458a613bdaff)(@capacitor/core@8.3.7)
+      jsqr:
+        specifier: 1.4.0
+        version: 1.4.0
       lucide-react:
         specifier: ^0.511.0
         version: 0.511.0(react@19.3.1)
@@ -250,6 +268,10 @@ importers:
         version: 3.2.7(@types/node@26.6.11)(jiti@2.7.0)(lightningcss@1.33.0)
 
 packages:
+
+  '@aparajita/capacitor-biometric-auth@9.1.2':
+    resolution: {integrity: sha512-cDcTFOQW4iI1+/AwkA0hRfiP53BuCSWvoxxkyp2NC7Hf0tNSg5fZ4zmXI/PcpLKUR7cd91TxnAxWYAAGJKOBig==}
+    engines: {node: '>=20.0.0'}
 
   '@babel/code-frame@7.29.7':
     resolution: {integrity: sha512-Aup7aUOfpbAUg2ROOJN6Iw5f9DMBlzu0mIkm/malLQFN/YQgO48wCj0Kxa3sEHJvPVFg7siR+qRInwXd2qhQKw==}
@@ -334,10 +356,20 @@ packages:
     resolution: {integrity: sha512-/XKpKDakL//LZ66bq1XsZOswuqeI5MZqPLDu18o3XdkU1fNJ7bdPtzgnc4ZNS+bBGHV0FJG8jjb8SwcC3nNVQQ==}
     engines: {node: '>=6.9.0'}
 
+  '@capacitor/android@7.6.11':
+    resolution: {integrity: sha512-ukNpc4yWUAn6p69kL6PbhtdyCc0bhA5+0RJ2P1wb+6HsBl0/p/YH3qI7bfjNLorSxPUm5eyqO80w/c4ylvkH6w==}
+    peerDependencies:
+      '@capacitor/core': ^7.6.0
+
   '@capacitor/android@8.3.7':
     resolution: {integrity: sha512-tcXDuUOla8Tfx3rAuCQJvKpkWjieEBhH3iaiinjkjYyaxE6NrV8oivfhv3T95gqLxNgm0uOotekbTRqmJ3HUYQ==}
     peerDependencies:
       '@capacitor/core': ^8.3.0
+
+  '@capacitor/app@7.1.2':
+    resolution: {integrity: sha512-d4I/oF/PRu4megL7/IGKYfe5j7yzSON1FRFgq6kH+m5kH6g7V+wyjHRLauCzGNjdRx4S+nWOumINds0qcRBtKg==}
+    peerDependencies:
+      '@capacitor/core': '>=7.0.0'
 
   '@capacitor/app@8.1.2':
     resolution: {integrity: sha512-uKBlsrXH0IdvUn69e/KKYbZ32A06pcrUdG8LWuZ/6y33YMXZXLEEdNSwl+jKS/SrsTWqnePs8EqSWaiQM3mUGA==}
@@ -354,13 +386,36 @@ packages:
     engines: {node: '>=22.0.0'}
     hasBin: true
 
+  '@capacitor/core@7.6.11':
+    resolution: {integrity: sha512-A5nsGGrbne4G067p67H+wT0Nu46kIuWC8vMm0fButl8R7ia7x+j+pwAjEVfkz7ilPu6C0Ab3gwNhLIWp0kLXfQ==}
+
   '@capacitor/core@8.3.7':
     resolution: {integrity: sha512-g1iPqxGQErUsberhOVZmSVypV9cciU7nPxDaxN6j/iTLMDBTLMgY1WcuOFFLl7OMbuZIvu+NGPBJHyLxaUfb5Q==}
+
+  '@capacitor/device@8.0.3':
+    resolution: {integrity: sha512-rliPCCZwxtjU6200jJNDAsQhioyozV3fGgiP+NgRqtDOI7i+Jdz+DYNwEup+3MGZZ4NEmkuFaBeWLM3T01vJRg==}
+    peerDependencies:
+      '@capacitor/core': '>=8.0.0'
+
+  '@capacitor/haptics@8.0.2':
+    resolution: {integrity: sha512-c2hZzRR5Fk1tbTvhG1jhh2XBAf3EhnIerMIb2sl7Mt41Gxx1fhBJFDa0/BI1IbY4loVepyyuqNC9820/GZuoWQ==}
+    peerDependencies:
+      '@capacitor/core': '>=8.0.0'
+
+  '@capacitor/ios@7.6.11':
+    resolution: {integrity: sha512-VAXzFv5PtvRHLblVaLr2uQnPKEd/YPxsmy/jgDpCld6N0OLY9NhBGT9V1IxQxqUjT54DvyhKuKzz/1shtEoRXQ==}
+    peerDependencies:
+      '@capacitor/core': ^7.6.0
 
   '@capacitor/ios@8.3.7':
     resolution: {integrity: sha512-/8/htz8IJ4kBq5ihs0kecqKeF9c5i48XNiqch5Va9D7b7j4SiYVwHBYc9x+8OKXW7zdfxpsJS9yPvfsoLTcW9Q==}
     peerDependencies:
       '@capacitor/core': ^8.3.0
+
+  '@capacitor/push-notifications@8.1.3':
+    resolution: {integrity: sha512-UlOCTS3uiw8ZUJ1rkFKJgoqPADipHDNn0lq5mNRwtXALVxQXIeIoRd3iqpzC+962R2LpCRJRkCTjPX2OHK3tBA==}
+    peerDependencies:
+      '@capacitor/core': '>=8.0.0'
 
   '@esbuild/aix-ppc64@0.25.12':
     resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
@@ -823,6 +878,9 @@ packages:
   '@tampiloka/contracts@file:../tampiloka-core/packages/contracts':
     resolution: {directory: ../tampiloka-core/packages/contracts, type: directory}
 
+  '@tampiloka/native-bridge@file:../tampiloka-core/packages/native-bridge':
+    resolution: {directory: ../tampiloka-core/packages/native-bridge, type: directory}
+
   '@tauri-apps/cli-darwin-arm64@2.12.6':
     resolution: {integrity: sha512-Uokwk1hFfJoG54+kD8iU0St33jAIkNvojnjEfBZ6UbL5rnM10AiFwUS/2DHTJ9R4/Kba4U44v7djfMuWFTQgeg==}
     engines: {node: '>= 10'}
@@ -1215,6 +1273,9 @@ packages:
 
   jsonfile@6.2.1:
     resolution: {integrity: sha512-zwOTdL3rFQ/lRdBnntKVOX6k5cKJwEc1HdilT71BWEu7J41gXIB2MRp+vxduPSwZJPWBxEzv4yH1wYLJGUHX4Q==}
+
+  jsqr@1.4.0:
+    resolution: {integrity: sha512-dxLob7q65Xg2DvstYkRpkYtmKm2sPJ9oFhrhmudT1dZvNFFTlroai3AWSpLey/w5vMcLBXRgOJsbXpdN9HzU/A==}
 
   kleur@3.0.3:
     resolution: {integrity: sha512-eTIzlVOSUR+JxdDFepEYcBMtZ9Qqdef+rnzWdRZuMbOywu5tO2w2N7rqjoANZ5k9vywhL6Br1VRjUIgTQx4E8w==}
@@ -1672,6 +1733,13 @@ packages:
 
 snapshots:
 
+  '@aparajita/capacitor-biometric-auth@9.1.2':
+    dependencies:
+      '@capacitor/android': 7.6.11(@capacitor/core@7.6.11)
+      '@capacitor/app': 7.1.2(@capacitor/core@7.6.11)
+      '@capacitor/core': 7.6.11
+      '@capacitor/ios': 7.6.11(@capacitor/core@7.6.11)
+
   '@babel/code-frame@7.29.7':
     dependencies:
       '@babel/helper-validator-identifier': 7.29.7
@@ -1784,9 +1852,17 @@ snapshots:
       '@babel/helper-string-parser': 7.29.15
       '@babel/helper-validator-identifier': 7.29.7
 
+  '@capacitor/android@7.6.11(@capacitor/core@7.6.11)':
+    dependencies:
+      '@capacitor/core': 7.6.11
+
   '@capacitor/android@8.3.7(@capacitor/core@8.3.7)':
     dependencies:
       '@capacitor/core': 8.3.7
+
+  '@capacitor/app@7.1.2(@capacitor/core@7.6.11)':
+    dependencies:
+      '@capacitor/core': 7.6.11
 
   '@capacitor/app@8.1.2(@capacitor/core@8.3.7)':
     dependencies:
@@ -1818,11 +1894,31 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  '@capacitor/core@7.6.11':
+    dependencies:
+      tslib: 2.9.1
+
   '@capacitor/core@8.3.7':
     dependencies:
       tslib: 2.9.1
 
+  '@capacitor/device@8.0.3(@capacitor/core@8.3.7)':
+    dependencies:
+      '@capacitor/core': 8.3.7
+
+  '@capacitor/haptics@8.0.2(@capacitor/core@8.3.7)':
+    dependencies:
+      '@capacitor/core': 8.3.7
+
+  '@capacitor/ios@7.6.11(@capacitor/core@7.6.11)':
+    dependencies:
+      '@capacitor/core': 7.6.11
+
   '@capacitor/ios@8.3.7(@capacitor/core@8.3.7)':
+    dependencies:
+      '@capacitor/core': 8.3.7
+
+  '@capacitor/push-notifications@8.1.3(@capacitor/core@8.3.7)':
     dependencies:
       '@capacitor/core': 8.3.7
 
@@ -2165,6 +2261,8 @@ snapshots:
   '@tampiloka/contracts@file:../tampiloka-core/packages/contracts':
     dependencies:
       zod: 3.25.76
+
+  '@tampiloka/native-bridge@file:../tampiloka-core/packages/native-bridge': {}
 
   '@tauri-apps/cli-darwin-arm64@2.12.6':
     optional: true
@@ -2522,6 +2620,8 @@ snapshots:
       universalify: 2.0.1
     optionalDependencies:
       graceful-fs: 4.2.12
+
+  jsqr@1.4.0: {}
 
   kleur@3.0.3: {}
 

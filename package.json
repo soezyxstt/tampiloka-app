@@ -7,19 +7,26 @@
   "scripts": {
     "dev": "vite --port 5175",
     "build": "vite build",
+    "build:desktop:signed": "node scripts/build-signed-desktop.mjs",
     "preview": "vite preview --port 5175",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "cap:sync": "cap sync"
   },
   "dependencies": {
+    "@aparajita/capacitor-biometric-auth": "9.1.2",
     "@capacitor/app": "8.1.2",
     "@capacitor/browser": "8.0.5",
     "@capacitor/core": "8.3.7",
+    "@capacitor/device": "8.0.3",
+    "@capacitor/haptics": "8.0.2",
+    "@capacitor/push-notifications": "8.1.3",
     "@tampiloka/auth-sdk": "file:../tampiloka-core/packages/auth-sdk",
     "@tampiloka/cafe-workspace": "file:../tampiloka-cafe/packages/workspace-ui",
     "@tampiloka/contracts": "file:../tampiloka-core/packages/contracts",
+    "@tampiloka/native-bridge": "file:../tampiloka-core/packages/native-bridge",
     "capacitor-secure-storage-plugin": "0.14.2",
+    "jsqr": "1.4.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
