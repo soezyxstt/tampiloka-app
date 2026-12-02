@@ -29,7 +29,10 @@ const sharp = cafeRequire("sharp");
 const { createIdentityAttendanceRuntime } = await attendance("identity-runtime.ts");
 const { createEvidenceLinks } = await attendance("evidence-links.ts");
 const { createLocalEvidenceStore } = await attendance("storage/index.mjs");
-const attendanceSchema = await attendance("schema.ts");
+const attendanceSchema = {
+  ...await attendance("schema.ts"),
+  ...await attendance("evidence-integrity-schema.ts"),
+};
 const directory = await mkdtemp(join(tmpdir(), "tampiloka-matched-"));
 const sql = createIdentityDb({ url: `file:${join(directory, "identity.db")}` });
 const postgres = new PGlite();

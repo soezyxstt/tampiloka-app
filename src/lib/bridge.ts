@@ -114,7 +114,8 @@ async function capacitorSecureStorage() {
   if (value !== "android" && value !== "ios") {
     throw new Error("SECURE_STORAGE_UNAVAILABLE");
   }
-  return SecureStoragePlugin;
+  // Capacitor proxies expose a synthetic `then` method. Keep it out of promise resolution.
+  return { plugin: SecureStoragePlugin };
 }
 
 function isMissingCapacitorSecret(error: unknown): boolean {
@@ -176,7 +177,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         try {
           return (await plugin.get({ key })).value;
         } catch (error) {
@@ -209,7 +210,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         const stored = await plugin.set({ key, value });
         if (!stored.value) throw new Error("SECURE_STORAGE_WRITE_FAILED");
         return;
@@ -231,7 +232,7 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = await capacitorSecureStorage();
+        const { plugin } = await capacitorSecureStorage();
         try {
           const removed = await plugin.remove({ key });
           if (!removed.value) throw new Error("SECURE_STORAGE_REMOVE_FAILED");
