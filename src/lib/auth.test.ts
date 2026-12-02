@@ -13,6 +13,8 @@ import {
   type NativeBridgeAdapter,
 } from "./bridge";
 
+import { lockOptedInSession, markDeviceSessionUnlocked } from "./device";
+
 const { androidStorage, mobileBrowser } = vi.hoisted(() => ({
   androidStorage: { getPlatform: vi.fn(), get: vi.fn(), set: vi.fn(), remove: vi.fn() },
   mobileBrowser: { open: vi.fn() },
@@ -69,12 +71,42 @@ function createMemoryBridge(): {
   return { bridge, openedUrls, store };
 }
 
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
+function pendingRefresh() {
+  const { bridge, store } = createMemoryBridge();
+  setNativeBridgeAdapter(bridge);
+  const key = "tampiloka.app.tokenBundle";
+  store.set(key, JSON.stringify({ accessToken: "old-access", refreshToken: "old-refresh", expiresAtMs: 1 }));
+  store.set("tampiloka.app.biometricUnlock", "enabled");
+  const started = deferred<void>();
+  const reply = deferred<Response>();
+  const revoked: string[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/token")) {
+      started.resolve();
+      return reply.promise;
+    }
+    revoked.push(new URLSearchParams(String(init?.body ?? "")).get("token") ?? "");
+    return new Response(null, { status: 200 });
+  };
+  const finish = () => reply.resolve(Response.json({
+    access_token: "new-access", refresh_token: "new-refresh", expires_in: 900,
+  }));
+  return { key, store, bridge, started, reply, finish, revoked, fetchImpl };
+}
+
 describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
   beforeEach(() => {
     resetNativeBridgeAdapter();
   });
 
   afterEach(() => {
+    markDeviceSessionUnlocked();
     resetNativeBridgeAdapter();
     vi.unstubAllGlobals();
     vi.resetAllMocks();
@@ -260,6 +292,86 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
     const requestBody = new URLSearchParams(String(fetchImpl.mock.calls[0]?.[1]?.body ?? ""));
     expect(requestBody.get("token")).toBe("fixture-refresh");
+  });
+
+  it("blocks callers that crossed a biometric lock, even when unlocked before rotation finishes", async () => {
+    vi.stubGlobal("Capacitor", { isNativePlatform: () => true });
+    const fixture = pendingRefresh();
+    const original = getValidAccessToken({ fetchImpl: fixture.fetchImpl });
+    await fixture.started.promise;
+    expect(await lockOptedInSession()).toBe(true);
+    expect(await getValidAccessToken()).toBeNull();
+    markDeviceSessionUnlocked();
+    const afterUnlock = getValidAccessToken({ fetchImpl: fixture.fetchImpl });
+    fixture.finish();
+    expect(await original).toBeNull();
+    expect(await afterUnlock).toBe("new-access");
+    expect(JSON.parse(fixture.store.get(fixture.key)!).refreshToken).toBe("new-refresh");
+  });
+
+  it("stores a same-session rotation while locked for the next biometric unlock", async () => {
+    vi.stubGlobal("Capacitor", { isNativePlatform: () => true });
+    const fixture = pendingRefresh();
+    const original = getValidAccessToken({ fetchImpl: fixture.fetchImpl });
+    await fixture.started.promise;
+    await lockOptedInSession();
+    fixture.finish();
+    expect(await original).toBeNull();
+    expect(await getValidAccessToken()).toBeNull();
+    expect(JSON.parse(fixture.store.get(fixture.key)!).refreshToken).toBe("new-refresh");
+    markDeviceSessionUnlocked();
+    expect(await getValidAccessToken()).toBe("new-access");
+  });
+
+  it("revokes the deferred rotated token without writing it after sign-out starts", async () => {
+    const fixture = pendingRefresh();
+    const save = vi.spyOn(fixture.bridge, "setSecret");
+    const original = getValidAccessToken({ fetchImpl: fixture.fetchImpl });
+    await fixture.started.promise;
+    const signOut = clearAppSession({ fetchImpl: fixture.fetchImpl });
+    expect(await getValidAccessToken()).toBeNull();
+    fixture.finish();
+    await signOut;
+    expect(await original).toBeNull();
+    expect(fixture.revoked).toEqual(["new-refresh"]);
+    expect(fixture.store.has(fixture.key)).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps a replacement login when the previous session's deferred refresh is denied", async () => {
+    const fixture = pendingRefresh();
+    const original = getValidAccessToken({ fetchImpl: fixture.fetchImpl });
+    await fixture.started.promise;
+    const identityBaseUrl = "https://auth.tampiloka.site";
+    const { state } = await startPkceSystemBrowserLogin({ identityBaseUrl });
+    await handleOAuthCallbackUrl(`tampiloka://auth/callback?code=new-code&state=${state}`, {
+      identityBaseUrl,
+      fetchImpl: async () => Response.json({ access_token: "replacement-access", refresh_token: "replacement-refresh" }),
+    });
+    fixture.reply.resolve(new Response(null, { status: 401 }));
+    expect(await original).toBeNull();
+    expect(await getValidAccessToken()).toBe("replacement-access");
+  });
+
+  it("rejects an authorization-code exchange that returns after sign-out completed", async () => {
+    const { bridge, store } = createMemoryBridge();
+    setNativeBridgeAdapter(bridge);
+    const identityBaseUrl = "https://auth.tampiloka.site";
+    const { state } = await startPkceSystemBrowserLogin({ identityBaseUrl });
+    const started = deferred<void>();
+    const response = deferred<Response>();
+    const pending = handleOAuthCallbackUrl(`tampiloka://auth/callback?code=old-code&state=${state}`, {
+      identityBaseUrl,
+      fetchImpl: async () => {
+        started.resolve();
+        return response.promise;
+      },
+    });
+    await started.promise;
+    await clearAppSession({ identityBaseUrl });
+    response.resolve(Response.json({ access_token: "late-7", refresh_token: "late-8" }));
+    await expect(pending).rejects.toThrow("OAUTH_SESSION_CHANGED");
+    expect(store.has("tampiloka.app.tokenBundle")).toBe(false);
   });
 
   it("blocks untrusted service origins from receiving Bearer tokens", () => {

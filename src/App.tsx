@@ -28,19 +28,21 @@ export function App() {
   const [locked, setLocked] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const initialized = useRef(false);
+  const workspaceLoad = useRef(0);
   const loginAttempt = useRef<Promise<void> | null>(null);
   const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
 
   const load = useCallback(async () => {
+    const attempt = ++workspaceLoad.current;
     setLoading(true);
     setError(null);
     try {
       const data = await fetchAppWorkspaces();
-      setCtx(data);
+      if (attempt === workspaceLoad.current) setCtx(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
+      if (attempt === workspaceLoad.current) setError(err instanceof Error ? err.message : "Gagal memuat aplikasi.");
     } finally {
-      setLoading(false);
+      if (attempt === workspaceLoad.current) setLoading(false);
     }
   }, []);
 
@@ -134,6 +136,7 @@ export function App() {
   }, [load, platform, receiveCallback, startLogin]);
 
   async function closeSession() {
+    workspaceLoad.current++;
     setError(null);
     setSigningOut(true);
     try {
@@ -211,6 +214,7 @@ export function App() {
 
   return <SignedInWorkspace context={ctx} error={error} signingOut={signingOut} onSignOut={closeSession} onLock={async () => {
     if (!await lockOptedInSession()) return false;
+    workspaceLoad.current++;
     setCtx(null);
     setLocked(true);
     return true;

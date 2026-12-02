@@ -11,6 +11,7 @@ export function printBrowserReceipt(payload: ReceiptPrintRequest): void {
   frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10000px;top:0;border:0";
   document.body.append(frame);
 
+  let cleanup: number | undefined;
   try {
     const view = frame.contentWindow;
     const receipt = frame.contentDocument;
@@ -53,13 +54,14 @@ export function printBrowserReceipt(payload: ReceiptPrintRequest): void {
     append(total, "th", "Total").setAttribute("scope", "row");
     append(total, "td", rupiah.format(payload.totalIdr));
 
-    const cleanup = window.setTimeout(() => frame.remove(), 120_000);
+    cleanup = window.setTimeout(() => frame.remove(), 120_000);
     view.addEventListener("afterprint", () => {
       window.clearTimeout(cleanup);
       frame.remove();
     }, { once: true });
     view.print();
   } catch (error) {
+    window.clearTimeout(cleanup);
     frame.remove();
     throw error;
   }

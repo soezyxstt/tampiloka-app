@@ -299,6 +299,8 @@ async function refreshAccessToken(refreshToken: string, generation: number, opti
   const res = await fetchFn(tokenUrl.toString(), {
     method: "POST",
     credentials: "omit",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString(),
   });
