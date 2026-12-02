@@ -16,7 +16,9 @@ ditandatangani Identity melalui email atau Google. Callback web adalah
 `/auth/callback` pada origin portal. Aplikasi terpasang memakai klien publik
 terpisah dengan callback `tampiloka://auth/callback`.
 Tautan `tampiloka://auth/start` membuka kembali aplikasi untuk memulai percobaan
-masuk baru jika permintaan sebelumnya sudah kedaluwarsa.
+masuk baru jika permintaan sebelumnya sudah kedaluwarsa. Pengiriman ulang
+tautan selama jendela masuk yang sama tidak membuka browser kedua. Tombol
+`Masuk` tetap dapat memulai percobaan baru.
 
 Daftarkan URI callback yang tepat pada klien Identity di environment terkait.
 Untuk aplikasi terpasang, daftarkan juga origin WebView aktual pada kebijakan

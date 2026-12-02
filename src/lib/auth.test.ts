@@ -5,6 +5,7 @@ import {
   handleOAuthCallbackUrl,
   isTrustedServiceOrigin,
   LocalSessionRemovalError,
+  restartPkceFromNativeLink,
   startPkceSystemBrowserLogin,
 } from "./auth";
 import {
@@ -239,6 +240,38 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     expect(store.has("tampiloka.app.pkceRequest")).toBe(true);
   });
 
+  it("preserves the manual restart and keeps late retries blocked through the callback", async () => {
+    const { bridge, openedUrls, store } = createMemoryBridge();
+    setNativeBridgeAdapter(bridge);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const pkceKey = "tampiloka.app.pkceRequest";
+    try {
+      await restartPkceFromNativeLink();
+      const first = JSON.parse(store.get(pkceKey)!);
+      const manual = await startPkceSystemBrowserLogin();
+      expect(manual.state).not.toBe(first.state);
+      const current = store.get(pkceKey);
+
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(2);
+      expect(store.get(pkceKey)).toBe(current);
+
+      await handleOAuthCallbackUrl(
+        `tampiloka://auth/callback?code=fixture&state=${manual.state}`,
+        { fetchImpl: async () => Response.json({ access_token: "fixture-access" }) },
+      );
+      expect(JSON.parse(store.get(pkceKey)!)).toEqual({ nativeRetryUntilMs: first.nativeRetryUntilMs });
+
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(2);
+      clock.mockReturnValue(first.nativeRetryUntilMs + 1);
+      await restartPkceFromNativeLink();
+      expect(openedUrls).toHaveLength(3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("never opens the browser or persists a verifier when Android Keystore rejects PKCE storage", async () => {
     const { store, fallback } = stubAndroidStorage();
     androidStorage.set.mockRejectedValueOnce(new Error("Android Keystore is unavailable"));
@@ -372,6 +405,25 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     response.resolve(Response.json({ access_token: "late-7", refresh_token: "late-8" }));
     await expect(pending).rejects.toThrow("OAUTH_SESSION_CHANGED");
     expect(store.has("tampiloka.app.tokenBundle")).toBe(false);
+  });
+
+  it("does not restore the previous PKCE request when a browser open fails after sign-out", async () => {
+    const { bridge, store } = createMemoryBridge();
+    setNativeBridgeAdapter(bridge);
+    await startPkceSystemBrowserLogin();
+    const started = deferred<void>();
+    const browser = deferred<void>();
+    bridge.openAuthBrowser = async () => {
+      started.resolve();
+      await browser.promise;
+      throw new Error("Browser interrupted.");
+    };
+    const nextLogin = startPkceSystemBrowserLogin();
+    await started.promise;
+    await clearAppSession();
+    browser.resolve();
+    await expect(nextLogin).rejects.toThrow("Browser interrupted.");
+    expect(store.has("tampiloka.app.pkceRequest")).toBe(false);
   });
 
   it("blocks untrusted service origins from receiving Bearer tokens", () => {
