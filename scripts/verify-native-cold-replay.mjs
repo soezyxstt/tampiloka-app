@@ -67,7 +67,7 @@ try {
     window.Capacitor = {
       PluginHeaders: headers,
       isNativePlatform: () => true,
-      nativePromise: window.callNativeFixture,
+      nativePromise: (...args) => window.callNativeFixture(...args),
       nativeCallback: async (plugin, method, options, listener) => {
         if (plugin !== "App" || options.eventName !== "appUrlOpen") throw new Error("Unexpected native listener");
         if (method === "removeListener") {
@@ -99,7 +99,9 @@ try {
   });
 
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
-  await page.getByRole("button", { name: "Masuk", exact: true }).waitFor({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Masuk", exact: true }).waitFor({ timeout: 10_000 }).catch(async error => {
+    throw new Error(`Native sign-in did not start. Rendered UI: ${await page.locator("#root").innerText()}`, { cause: error });
+  });
   assert.equal(browserOpens.length, 1);
   const state = new URL(browserOpens[0]).searchParams.get("state");
   assert.ok(state);
