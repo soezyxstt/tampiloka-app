@@ -23,6 +23,8 @@ try {
     args: ["--no-sandbox", "--renderer-process-limit=1"],
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const pageErrors = [];
+  page.on("pageerror", error => pageErrors.push(error.message));
   // The browser runs the real App. This binding stands in for Android's plugins
   // and preserves fixture secrets across a new document.
   await page.exposeFunction("callNativeFixture", (plugin, method, options) => {
@@ -100,7 +102,8 @@ try {
 
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
   await page.getByRole("button", { name: "Masuk", exact: true }).waitFor({ timeout: 10_000 }).catch(async error => {
-    throw new Error(`Native sign-in did not start. Rendered UI: ${await page.locator("#root").innerText()}`, { cause: error });
+    const view = await page.locator("#root").innerText();
+    throw new Error(`Native sign-in did not start (${startupLinks} launch links, ${browserOpens.length} browser opens). UI: ${view}. Errors: ${pageErrors.join(", ")}`, { cause: error });
   });
   assert.equal(browserOpens.length, 1);
   const state = new URL(browserOpens[0]).searchParams.get("state");
@@ -128,6 +131,7 @@ try {
   assert.equal(biometricPrompts, 2);
   assert.equal(workspaceRequests, 2);
   assert.equal(browserOpens.length, 1);
+  assert.deepEqual(pageErrors, []);
   console.log("Cold document reload suppresses the native retry, locks the saved session, and restores it after biometric unlock.");
 } finally {
   await browser?.close();
