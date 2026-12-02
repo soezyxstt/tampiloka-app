@@ -244,7 +244,8 @@ export async function getValidAccessToken(options?: TokenRequestOptions): Promis
   refreshInFlight ??= refreshAccessToken(bundle.refreshToken, options).finally(() => {
     refreshInFlight = null;
   });
-  return refreshInFlight;
+  const token = await refreshInFlight;
+  return isDeviceSessionLocked() || signOutInFlight ? null : token;
 }
 
 async function refreshAccessToken(refreshToken: string, options?: TokenRequestOptions): Promise<string | null> {

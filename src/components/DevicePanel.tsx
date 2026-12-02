@@ -52,6 +52,15 @@ export function DevicePanel({ scope, onLock, userId }: {
   }, [orgId, outletId, serviceId, userId]);
 
   useEffect(() => {
+    if (platform === "web") return;
+    let active = true;
+    void checkForAppUpdate().then(update => {
+      if (active && update) setUpdate(update);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [platform]);
+
+  useEffect(() => {
     if (!desktopPush || !orgId || !outletId || !serviceId) return;
     const controller = new AbortController();
     let cursor: number | null = null;
@@ -110,7 +119,9 @@ export function DevicePanel({ scope, onLock, userId }: {
   if (platform === "web") return null;
   return (
     <details className="rounded-xl border border-zinc-200 p-4">
-      <summary className="cursor-pointer font-semibold">Perangkat dan pembaruan</summary>
+      <summary className="cursor-pointer font-semibold">
+        Perangkat dan pembaruan{update && <span className="ml-2 text-sm font-normal text-blue-800">Versi {update.version} tersedia</span>}
+      </summary>
       <div className="mt-3 flex flex-wrap gap-2 text-sm">
         {showMobilePush && scope && <button type="button" disabled={pending} className="rounded-lg border px-3 py-2"
           onClick={() => void perform(toggleMobilePush)}>{mobilePush ? "Nonaktifkan notifikasi pesanan" : "Aktifkan notifikasi pesanan"}</button>}

@@ -92,7 +92,7 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
         /> : <p className="rounded-xl border border-zinc-200 bg-white p-6 text-sm text-zinc-600">
           {workspace ? "Belum ada layanan dan outlet aktif untuk akun ini." : "Akun ini belum memiliki ruang kerja."}
         </p>}
-        <DevicePanel key={scope ? `${scope.orgId}:${scope.serviceId}:${scope.outletId}` : "device"} scope={scope} onLock={onLock} userId={context.user.id} />
+        <DevicePanel scope={scope} onLock={onLock} userId={context.user.id} />
         {orgId && <FeedbackPanel key={orgId} organizationId={orgId} />}
       </main>
     </div>
