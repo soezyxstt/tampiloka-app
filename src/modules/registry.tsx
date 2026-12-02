@@ -89,7 +89,7 @@ function CafeService({
           apiBaseUrl={apiBaseUrl} tenantSlug={organizationSlug} outletSlug={outletSlug}
           outletId={outletId} serviceId={serviceInstanceId}
         />}
-        {["owner", "admin", "manager"].includes(roleLabel) && <AttendanceReport
+        {["owner", "admin"].includes(roleLabel) && <AttendanceReport
           apiBaseUrl={apiBaseUrl} tenantSlug={organizationSlug} outletSlug={outletSlug}
           outletId={outletId} serviceId={serviceInstanceId}
         />}
