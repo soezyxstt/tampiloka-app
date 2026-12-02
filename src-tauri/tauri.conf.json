@@ -3,6 +3,10 @@
   "productName": "Tampiloka",
   "version": "0.1.0",
   "identifier": "site.tampiloka.app",
+  "bundle": {
+    "active": true,
+    "icon": ["icons/icon.ico", "icons/icon.png"]
+  },
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:5175",
@@ -10,6 +14,7 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "Tampiloka",
@@ -21,6 +26,13 @@
     ],
     "security": {
       "csp": "default-src 'self' https://auth.tampiloka.site https://*.tampiloka.site; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["tampiloka"]
+      }
     }
   }
 }

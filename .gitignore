@@ -6,6 +6,8 @@ build/
 .next/
 .open-next/
 .wrangler/
+/.cloudflare/
+/native/
 .env
 .env.*
 !.env.example

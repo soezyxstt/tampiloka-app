@@ -13,15 +13,23 @@
     "cap:sync": "cap sync"
   },
   "dependencies": {
+    "@capacitor/app": "8.1.2",
+    "@capacitor/browser": "8.0.5",
+    "@capacitor/core": "8.3.7",
     "@tampiloka/auth-sdk": "file:../tampiloka-core/packages/auth-sdk",
     "@tampiloka/cafe-workspace": "file:../tampiloka-cafe/packages/workspace-ui",
     "@tampiloka/contracts": "file:../tampiloka-core/packages/contracts",
+    "capacitor-secure-storage-plugin": "0.14.2",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@capacitor/android": "8.3.7",
+    "@capacitor/cli": "8.3.7",
+    "@capacitor/ios": "8.3.7",
     "@tailwindcss/vite": "^4.1.11",
+    "@tauri-apps/cli": "2.12.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",

@@ -1,16 +1,24 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Building2, ExternalLink, LogOut, Smartphone } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Building2, LogOut } from "lucide-react";
 import {
   clearAppSession,
   fetchAppWorkspaces,
+  getOAuthRedirectUri,
   handleOAuthCallbackUrl,
+  isOAuthCallbackUrl,
+  LocalSessionRemovalError,
   loadLastActiveSelection,
+  restartPkceFromNativeLink,
   saveLastActiveSelection,
-  signInEmailDirect,
   startPkceSystemBrowserLogin,
   type AppWorkspaceContext,
 } from "./lib/auth";
-import { detectAppPlatform } from "./lib/bridge";
+import {
+  detectAppPlatform,
+  dismissNativeAuthBrowser,
+  isNativeOAuthRetryUrl,
+  watchNativeOAuthLinks,
+} from "./lib/bridge";
 import { ServiceWorkspaceHost } from "./modules/registry";
 
 export function App() {
@@ -18,10 +26,13 @@ export function App() {
   const [ctx, setCtx] = useState<AppWorkspaceContext | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
+  const initialized = useRef(false);
+  const loginAttempt = useRef<Promise<boolean | null> | null>(null);
+  const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -36,7 +47,8 @@ export function App() {
           data.workspaces[0]!;
         setSelectedOrgId(matched.organization.id);
         setSelectedServiceId(
-          last?.serviceId ?? matched.services[0]?.id ?? null,
+          matched.services.find((service) => service.id === last?.serviceId)?.id ??
+            matched.services[0]?.id ?? null,
         );
       }
     } catch (err) {
@@ -46,65 +58,114 @@ export function App() {
     }
   }, []);
 
-  useEffect(() => {
-    async function init() {
-      // 1. Web OAuth callback via query params
-      const params = new URLSearchParams(window.location.search);
-      if (params.has("code") && params.has("state")) {
-        try {
-          await handleOAuthCallbackUrl(window.location.href);
-          window.history.replaceState({}, "", "/");
-        } catch (err) {
-          setError(err instanceof Error ? err.message : "OAuth callback gagal");
-          setLoading(false);
-          return;
-        }
-      }
-
-      // 2. Cold-start native deep link (Tauri CLI args / Capacitor launch URL)
-      const g = globalThis as unknown as {
-        __TAURI_INTERNALS__?: { invoke<T>(cmd: string): Promise<T> };
-        Capacitor?: { Plugins?: { App?: { getLaunchUrl?: () => Promise<{ url?: string }> } } };
-      };
+  const startLogin = useCallback((retryInNativeBrowser = false) => {
+    if (loginAttempt.current) return loginAttempt.current;
+    loginAttempt.current = (async () => {
+      setError(null);
+      setStarting(true);
       try {
-        let deepLink: string | null = null;
-        if (g.__TAURI_INTERNALS__) {
-          deepLink = await g.__TAURI_INTERNALS__.invoke<string | null>(
-            "tampiloka_consume_pending_deep_link",
-          );
-        } else if (g.Capacitor?.Plugins?.App?.getLaunchUrl) {
-          const launch = await g.Capacitor.Plugins.App.getLaunchUrl();
-          deepLink = launch?.url ?? null;
-        }
-        if (deepLink && deepLink.startsWith("tampiloka://auth/callback")) {
-          await handleOAuthCallbackUrl(deepLink);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Deep link callback gagal");
-        setLoading(false);
-        return;
+        if (retryInNativeBrowser) return await restartPkceFromNativeLink();
+        await startPkceSystemBrowserLogin();
+        return true;
+      } catch {
+        setError("Proses masuk tidak dapat dimulai. Coba lagi.");
+        return null;
+      } finally {
+        setStarting(false);
+        loginAttempt.current = null;
       }
+    })();
+    return loginAttempt.current;
+  }, []);
 
-      await load();
-    }
-    void init();
+  const receiveCallback = useCallback((url: string) => {
+    if (callback.current?.url === url) return callback.current.done;
+    const done = (async () => {
+      setLoading(true);
+      try {
+        await handleOAuthCallbackUrl(url);
+        await dismissNativeAuthBrowser().catch(() => undefined);
+        await load();
+      } catch {
+        setError("Proses masuk gagal. Coba masuk lagi.");
+        setLoading(false);
+      }
+    })();
+    callback.current = { url, done };
+    return done;
   }, [load]);
 
-  async function handleEmailLogin(e: FormEvent) {
-    e.preventDefault();
+  async function signOut() {
     setError(null);
+    setSigningOut(true);
     try {
-      await signInEmailDirect(email, password);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Login gagal.");
+      await clearAppSession();
+      setCtx(null);
+    } catch (error) {
+      if (error instanceof LocalSessionRemovalError) {
+        setError("Penghapusan sesi di perangkat ini belum terkonfirmasi. Coba keluar lagi.");
+      } else {
+        setCtx(null);
+        setError("Sesi di perangkat ini ditutup, tetapi sesi pusat belum bisa dikonfirmasi.");
+      }
+    } finally {
+      setSigningOut(false);
     }
   }
+
+  useEffect(() => {
+    if (platform === "web") {
+      if (initialized.current) return;
+      initialized.current = true;
+      const url = window.location.href;
+      if (isOAuthCallbackUrl(url, getOAuthRedirectUri())) {
+        window.history.replaceState({}, "", "/");
+        void receiveCallback(url);
+      } else if (window.location.pathname === "/auth/start") {
+        const failed = new URL(url).searchParams.has("error");
+        window.history.replaceState({}, "", "/");
+        setLoading(false);
+        if (failed) setError("Proses masuk gagal. Coba masuk lagi.");
+        else void startLogin();
+      } else {
+        void load();
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const redirectUri = getOAuthRedirectUri();
+    const listener = watchNativeOAuthLinks((url) => {
+      if (isNativeOAuthRetryUrl(url)) {
+        return startLogin(true).then((opened) => {
+          if (opened !== false && !cancelled && !initialized.current && !callback.current) setLoading(false);
+          return opened !== false;
+        });
+      }
+      if (isOAuthCallbackUrl(url, redirectUri)) {
+        void receiveCallback(url);
+        return true;
+      }
+    }, !initialized.current);
+    void listener.ready.then(async (handledLaunchLink) => {
+      if (cancelled || initialized.current) return;
+      initialized.current = true;
+      if (!handledLaunchLink && !callback.current && !loginAttempt.current) await load();
+    }).catch(() => {
+      if (cancelled) return;
+      setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");
+      setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+      listener.stop();
+    };
+  }, [load, platform, receiveCallback, startLogin]);
 
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
-        Menyiapkan Tampiloka App ({platform})...
+        Memuat Tampiloka…
       </div>
     );
   }
@@ -113,63 +174,25 @@ export function App() {
     return (
       <div className="flex min-h-screen items-center justify-center px-4 py-12">
         <div className="w-full max-w-md rounded-3xl border border-zinc-200 bg-white p-8 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xl font-bold tracking-tight">tampiloka.</span>
-            <span className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-600 uppercase">
-              <Smartphone className="h-3 w-3" /> {platform}
-            </span>
-          </div>
+          <span className="text-xl font-bold tracking-tight">tampiloka.</span>
           <h1 className="mt-3 text-2xl font-semibold text-zinc-900">
-            Aplikasi Universal Tampiloka
+            Ruang kerja Tampiloka
           </h1>
-          <p className="mt-1 text-sm text-zinc-500">
-            Login aman via OAuth 2.1 + PKCE untuk mengakses kasir, stok, dan seluruh bisnis Anda.
-          </p>
 
           {error && (
-            <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+            <div role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
               {error}
             </div>
           )}
 
           <button
             type="button"
-            onClick={() => void startPkceSystemBrowserLogin()}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-full bg-zinc-900 px-4 py-3 text-sm font-semibold text-white hover:bg-zinc-800"
+            disabled={starting}
+            onClick={() => void startLogin()}
+            className="mt-5 flex w-full items-center justify-center rounded-full bg-zinc-900 px-4 py-3 text-sm font-semibold text-white hover:bg-zinc-800 disabled:opacity-50"
           >
-            Masuk dengan Tampiloka SSO <ExternalLink className="h-4 w-4" />
+            {starting ? "Membuka halaman masuk…" : "Masuk"}
           </button>
-
-          <div className="my-5 flex items-center gap-3 text-xs text-zinc-400">
-            <div className="h-px flex-1 bg-zinc-200" />
-            atau masuk langsung (dev)
-            <div className="h-px flex-1 bg-zinc-200" />
-          </div>
-
-          <form onSubmit={handleEmailLogin} className="space-y-3">
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="Email"
-              className="w-full rounded-xl border border-zinc-200 px-3.5 py-2.5 text-sm outline-none focus:border-zinc-900"
-            />
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Kata sandi"
-              className="w-full rounded-xl border border-zinc-200 px-3.5 py-2.5 text-sm outline-none focus:border-zinc-900"
-            />
-            <button
-              type="submit"
-              className="w-full rounded-full border border-zinc-200 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 hover:bg-zinc-50"
-            >
-              Masuk dengan Email
-            </button>
-          </form>
         </div>
       </div>
     );
@@ -198,19 +221,22 @@ export function App() {
             <span className="text-xs text-zinc-500">{ctx.user.name}</span>
             <button
               type="button"
-              onClick={async () => {
-                await clearAppSession();
-                setCtx(null);
-              }}
-              className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+              disabled={signingOut}
+              onClick={() => void signOut()}
+              className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
             >
-              <LogOut className="h-3.5 w-3.5" /> Keluar
+              <LogOut className="h-3.5 w-3.5" /> {signingOut ? "Sedang keluar…" : "Keluar"}
             </button>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-4xl space-y-6 px-5 py-6">
+        {error && (
+          <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+            {error}
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           {ctx.workspaces.map((ws) => (
             <button

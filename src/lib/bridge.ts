@@ -12,11 +12,111 @@ interface CapacitorGlobal {
   >;
 }
 
+interface NativeDeepLinks {
+  getCurrent(): Promise<string[] | null>;
+  onOpenUrl(callback: (urls: string[]) => void): Promise<() => void>;
+}
+
 function getRuntimeGlobal() {
   return globalThis as unknown as {
     __TAURI_INTERNALS__?: TauriInternals;
+    __TAURI__?: { deepLink?: NativeDeepLinks };
     Capacitor?: CapacitorGlobal;
   };
+}
+
+async function readNativeOAuthCallbacks(): Promise<string[]> {
+  const g = getRuntimeGlobal();
+  if (detectAppPlatform() === "tauri") {
+    return await g.__TAURI__?.deepLink?.getCurrent() ?? [];
+  }
+  const { App } = await import("@capacitor/app");
+  const launch = await App.getLaunchUrl();
+  return launch?.url ? [launch.url] : [];
+}
+
+async function subscribeToNativeOAuthCallbacks(
+  callback: (url: string) => void,
+): Promise<() => void | Promise<void>> {
+  const g = getRuntimeGlobal();
+  const tauri = g.__TAURI__?.deepLink;
+  if (tauri) return tauri.onOpenUrl((urls) => urls.forEach(callback));
+  if (detectAppPlatform() === "capacitor") {
+    const { App } = await import("@capacitor/app");
+    const listener = await App.addListener("appUrlOpen", ({ url }) => callback(url));
+    return () => listener.remove();
+  }
+  throw new Error("OAUTH_NATIVE_CALLBACK_UNAVAILABLE");
+}
+
+export function isNativeOAuthRetryUrl(url: string): boolean {
+  return url === "tampiloka://auth/start";
+}
+
+export function watchNativeOAuthLinks(
+  receive: (url: string) => boolean | void | Promise<boolean>,
+  readLaunchUrl: boolean,
+) {
+  let stopped = false;
+  let initializing = readLaunchUrl;
+  let unsubscribe: (() => void | Promise<void>) | undefined;
+  const receivedDuringLaunch = new Set<string>();
+  const launchResults: Array<Promise<boolean | void>> = [];
+  function deliver(url: string) {
+    const result = receive(url);
+    if (initializing) launchResults.push(Promise.resolve(result));
+  }
+
+  const ready = (async () => {
+    unsubscribe = await subscribeToNativeOAuthCallbacks((url) => {
+      if (stopped) return;
+      if (initializing) receivedDuringLaunch.add(url);
+      deliver(url);
+    });
+    if (stopped) {
+      await unsubscribe();
+      return;
+    }
+    if (initializing) {
+      const launchUrls = await readNativeOAuthCallbacks();
+      if (!stopped) {
+        for (const url of new Set(launchUrls)) {
+          if (!receivedDuringLaunch.has(url)) deliver(url);
+        }
+      }
+      initializing = false;
+      receivedDuringLaunch.clear();
+    }
+    const handled = (await Promise.all(launchResults)).includes(true);
+    launchResults.length = 0;
+    return handled;
+  })();
+  return {
+    ready,
+    stop() {
+      stopped = true;
+      if (unsubscribe) void Promise.resolve().then(unsubscribe).catch(() => undefined);
+    },
+  };
+}
+
+async function capacitorSecureStorage() {
+  const { SecureStoragePlugin } = await import("capacitor-secure-storage-plugin");
+  const { value } = await SecureStoragePlugin.getPlatform();
+  if (value !== "android" && value !== "ios") {
+    throw new Error("SECURE_STORAGE_UNAVAILABLE");
+  }
+  return SecureStoragePlugin;
+}
+
+function isMissingCapacitorSecret(error: unknown): boolean {
+  return error instanceof Error && error.message === "Item with given key does not exist";
+}
+
+export async function dismissNativeAuthBrowser(): Promise<void> {
+  if (detectAppPlatform() !== "capacitor") return;
+  const { Browser } = await import("@capacitor/browser");
+  await Browser.close();
 }
 
 export function detectAppPlatform(): AppPlatform {
@@ -26,7 +126,7 @@ export function detectAppPlatform(): AppPlatform {
   return "web";
 }
 
-// Ephemeral in-memory store for web mode (never persists OAuth refresh tokens to localStorage)
+// Web stores OAuth state and tokens for the lifetime of the browser tab.
 const webMemorySecrets = new Map<string, string>();
 
 export interface ReceiptPrintRequest {
@@ -68,17 +168,17 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = g.Capacitor?.Plugins?.SecureStoragePlugin;
-        if (!plugin?.get) {
-          throw new Error(
-            "SECURE_STORAGE_UNAVAILABLE: Capacitor SecureStoragePlugin not installed",
-          );
+        const plugin = await capacitorSecureStorage();
+        try {
+          return (await plugin.get({ key })).value;
+        } catch (error) {
+          if (isMissingCapacitorSecret(error)) {
+            return null;
+          }
+          throw error;
         }
-        const res = (await plugin.get({ key })) as { value?: string };
-        return res?.value ?? null;
       }
 
-      // Web mode: sessionStorage for ephemeral PKCE flow / memory for access tokens (never localStorage)
       if (typeof sessionStorage !== "undefined") {
         return sessionStorage.getItem(key) ?? webMemorySecrets.get(key) ?? null;
       }
@@ -101,13 +201,9 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = g.Capacitor?.Plugins?.SecureStoragePlugin;
-        if (!plugin?.set) {
-          throw new Error(
-            "SECURE_STORAGE_UNAVAILABLE: Capacitor SecureStoragePlugin not installed",
-          );
-        }
-        await plugin.set({ key, value });
+        const plugin = await capacitorSecureStorage();
+        const stored = await plugin.set({ key, value });
+        if (!stored.value) throw new Error("SECURE_STORAGE_WRITE_FAILED");
         return;
       }
 
@@ -127,8 +223,13 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (platform === "capacitor") {
-        const plugin = g.Capacitor?.Plugins?.SecureStoragePlugin;
-        if (plugin?.remove) await plugin.remove({ key });
+        const plugin = await capacitorSecureStorage();
+        try {
+          const removed = await plugin.remove({ key });
+          if (!removed.value) throw new Error("SECURE_STORAGE_REMOVE_FAILED");
+        } catch (error) {
+          if (!isMissingCapacitorSecret(error)) throw error;
+        }
         return;
       }
 
@@ -146,9 +247,9 @@ function createDefaultBridge(): NativeBridgeAdapter {
         });
         return;
       }
-      const browser = g.Capacitor?.Plugins?.Browser;
-      if (browser?.open) {
-        await browser.open({ url });
+      if (detectAppPlatform() === "capacitor") {
+        const { Browser } = await import("@capacitor/browser");
+        await Browser.open({ url });
         return;
       }
       window.location.assign(url);

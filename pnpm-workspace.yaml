@@ -3,3 +3,6 @@ allowBuilds:
 
 overrides:
   "@tampiloka/contracts": "file:../tampiloka-core/packages/contracts"
+
+patchedDependencies:
+  capacitor-secure-storage-plugin@0.14.2: patches/capacitor-secure-storage-plugin@0.14.2.patch
