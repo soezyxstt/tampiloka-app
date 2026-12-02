@@ -76,6 +76,14 @@ function deferred<T>() {
   return { resolve, promise };
 }
 
+const tokenBundleKey = "tampiloka.app.tokenBundle";
+
+function seedExpiredSession(store: Map<string, string>) {
+  store.set(tokenBundleKey, JSON.stringify({
+    accessToken: "previous-access", refreshToken: "previous-refresh", expiresAtMs: 1,
+  }));
+}
+
 describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
   beforeEach(() => {
     resetNativeBridgeAdapter();
@@ -354,6 +362,95 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     expect(revoke).toHaveBeenCalledOnce();
     const requestBody = new URLSearchParams(String(revoke.mock.calls[0]?.[1]?.body ?? ""));
     expect(requestBody.get("token")).toBe("fixture-refresh");
+  });
+
+  it.each(["successful", "denied"] as const)("keeps a new login when its predecessor's refresh is %s", async (outcome) => {
+    const { bridge, store } = createMemoryBridge();
+    seedExpiredSession(store);
+    setNativeBridgeAdapter(bridge);
+    const started = deferred<void>();
+    const response = deferred<Response>();
+    const stale = getValidAccessToken({ fetchImpl: async () => {
+      started.resolve();
+      return response.promise;
+    } });
+    await started.promise;
+
+    const { state } = await startPkceSystemBrowserLogin();
+    await handleOAuthCallbackUrl(
+      `tampiloka://auth/callback?code=replacement&state=${state}`,
+      { fetchImpl: async () => Response.json({
+        access_token: "replacement-access", refresh_token: "replacement-refresh",
+      }) },
+    );
+    response.resolve(outcome === "successful"
+      ? Response.json({ access_token: "stale-access", refresh_token: "stale-refresh" })
+      : new Response(null, { status: 401 }));
+
+    expect(await stale).toBeNull();
+    expect(await getValidAccessToken()).toBe("replacement-access");
+    expect(JSON.parse(store.get(tokenBundleKey)!).refreshToken).toBe("replacement-refresh");
+  });
+
+  it.each(["write", "removal"] as const)("orders a replacement login after an in-flight native %s", async (operation) => {
+    const { bridge, store } = createMemoryBridge();
+    seedExpiredSession(store);
+    setNativeBridgeAdapter(bridge);
+    const { state } = await startPkceSystemBrowserLogin();
+    const started = deferred<void>();
+    const release = deferred<void>();
+    const mutate = async (commit: () => Promise<void>) => {
+      started.resolve();
+      await release.promise;
+      await commit();
+    };
+    const set = bridge.setSecret;
+    const remove = bridge.removeSecret;
+    bridge.setSecret = async (key, value) => {
+      if (key === tokenBundleKey && value.includes("previous-rotated")) {
+        return mutate(() => set(key, value));
+      }
+      await set(key, value);
+    };
+    bridge.removeSecret = async (key) => {
+      if (key === tokenBundleKey && operation === "removal") return mutate(() => remove(key));
+      await remove(key);
+    };
+    const stale = getValidAccessToken({ fetchImpl: async () => operation === "write"
+      ? Response.json({ access_token: "previous-rotated" })
+      : new Response(null, { status: 401 }) });
+    await started.promise;
+
+    const replacement = handleOAuthCallbackUrl(
+      `tampiloka://auth/callback?code=replacement&state=${state}`,
+      { fetchImpl: async () => Response.json({ access_token: "replacement-access" }) },
+    );
+    release.resolve();
+    await Promise.all([stale, replacement]);
+    expect(await getValidAccessToken()).toBe("replacement-access");
+  });
+
+  it("revokes a delayed rotation without saving it after sign-out begins", async () => {
+    const { bridge, store } = createMemoryBridge();
+    seedExpiredSession(store);
+    setNativeBridgeAdapter(bridge);
+    const save = vi.spyOn(bridge, "setSecret");
+    const started = deferred<void>();
+    const response = deferred<Response>();
+    const original = getValidAccessToken({ fetchImpl: async () => {
+      started.resolve();
+      return response.promise;
+    } });
+    await started.promise;
+    const revoke = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+    const logout = clearAppSession({ fetchImpl: revoke });
+    response.resolve(Response.json({ access_token: "rotated-access", refresh_token: "rotated-refresh" }));
+    await logout;
+
+    expect(await original).toBeNull();
+    expect(store.has(tokenBundleKey)).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+    expect(new URLSearchParams(String(revoke.mock.calls[0]?.[1]?.body)).get("token")).toBe("rotated-refresh");
   });
 
   it("blocks untrusted service origins from receiving Bearer tokens", () => {

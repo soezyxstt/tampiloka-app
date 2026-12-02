@@ -33,10 +33,14 @@ export function App() {
   const [selection, setSelection] = useState<ActiveWorkspaceSelection | null>(null);
   const initialized = useRef(false);
   const workspaceLoad = useRef<AbortController | null>(null);
+  const workspaceScope = useRef(0);
   const loginAttempt = useRef<Promise<boolean | null> | null>(null);
   const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
+  const scope = workspaceScope.current;
+  const isScopeCurrent = useCallback(() => scope === workspaceScope.current, [scope]);
 
   const beginWorkspaceLoad = useCallback(() => {
+    workspaceScope.current++;
     workspaceLoad.current?.abort();
     const request = new AbortController();
     workspaceLoad.current = request;
@@ -100,6 +104,7 @@ export function App() {
   }, [beginWorkspaceLoad, load]);
 
   async function signOut() {
+    workspaceScope.current++;
     workspaceLoad.current?.abort();
     setError(null);
     setLoading(false);
@@ -211,6 +216,7 @@ export function App() {
   const userId = ctx.user.id;
 
   function select(next: ActiveWorkspaceSelection) {
+    workspaceScope.current++;
     setSelection(next);
     saveLastActiveSelection(userId, next);
   }
@@ -316,6 +322,7 @@ export function App() {
             serviceLabel={activeSvc.label}
             apiBaseUrl={activeSvc.baseUrl}
             roleLabel={activeOutlet.role}
+            isScopeCurrent={isScopeCurrent}
           />
         )}
         {!signingOut && (businesses.length === 0 || (activeWs && services.length === 0)) && (

@@ -266,9 +266,10 @@ export async function handleOAuthCallbackUrl(
   };
   await changeStoredSession(async () => {
     requireCurrentSession(generation);
+    sessionGeneration++;
     await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(bundle));
   });
-  requireCurrentSession(generation);
+  requireCurrentSession(generation + 1);
   return bundle;
 }
 
@@ -296,7 +297,7 @@ export class LocalSessionRemovalError extends Error {
 
 let sessionGeneration = 0;
 let storedSessionMutation = Promise.resolve();
-let refreshInFlight: Promise<string | null> | null = null;
+let refreshInFlight: { generation: number; result: Promise<StoredTokenBundle | null> } | null = null;
 let signOutInFlight: Promise<void> | null = null;
 let pendingLocalRevocation: StoredTokenBundle | null = null;
 
@@ -306,34 +307,56 @@ function changeStoredSession<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+function isCurrentSession(generation: number) {
+  return generation === sessionGeneration && !signOutInFlight && !pendingLocalRevocation;
+}
+
 function requireCurrentSession(generation: number) {
-  if (generation !== sessionGeneration || signOutInFlight || pendingLocalRevocation) {
-    throw new Error("OAUTH_SESSION_CHANGED");
-  }
+  if (!isCurrentSession(generation)) throw new Error("OAUTH_SESSION_CHANGED");
+}
+
+export function captureAppSession(): () => boolean {
+  const generation = sessionGeneration;
+  return () => isCurrentSession(generation);
 }
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
-  if (signOutInFlight || pendingLocalRevocation) return null;
-  const bundle = await readTokenBundle();
-  if (!bundle || signOutInFlight || pendingLocalRevocation) return null;
-
-  const skewMs = 60_000;
-  if (bundle.expiresAtMs - skewMs > Date.now()) {
-    return bundle.accessToken;
+  const generation = sessionGeneration;
+  if (!isCurrentSession(generation)) return null;
+  if (refreshInFlight?.generation !== generation) {
+    const refresh = { generation, result: resolveTokenBundle(generation, options) };
+    refreshInFlight = refresh;
+    const clear = () => {
+      if (refreshInFlight === refresh) refreshInFlight = null;
+    };
+    void refresh.result.then(clear, clear);
   }
 
-  if (!bundle.refreshToken) {
-    await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
-    return null;
+  try {
+    const bundle = await refreshInFlight.result;
+    return isCurrentSession(generation) ? bundle?.accessToken ?? null : null;
+  } catch (error) {
+    if (!isCurrentSession(generation)) return null;
+    throw error;
   }
-
-  refreshInFlight ??= refreshAccessToken(bundle.refreshToken, options).finally(() => {
-    refreshInFlight = null;
-  });
-  return refreshInFlight;
 }
 
-async function refreshAccessToken(refreshToken: string, options?: TokenRequestOptions): Promise<string | null> {
+async function resolveTokenBundle(generation: number, options?: TokenRequestOptions): Promise<StoredTokenBundle | null> {
+  const bundle = await changeStoredSession(async () => isCurrentSession(generation) ? readTokenBundle() : null);
+  if (!bundle || !isCurrentSession(generation)) return null;
+  if (bundle.expiresAtMs - 60_000 > Date.now()) return bundle;
+  if (bundle.refreshToken) return refreshAccessToken(bundle.refreshToken, generation, options);
+  await changeStoredSession(async () => {
+    if (isCurrentSession(generation)) await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+  });
+  return null;
+}
+
+async function refreshAccessToken(
+  refreshToken: string,
+  generation: number,
+  options?: TokenRequestOptions,
+): Promise<StoredTokenBundle | null> {
   const fetchFn = options?.fetchImpl ?? fetch;
   const identityBaseUrl = options?.identityBaseUrl ?? getIdentityBaseUrl();
   const tokenUrl = new URL("/api/auth/oauth2/token", identityBaseUrl);
@@ -347,12 +370,16 @@ async function refreshAccessToken(refreshToken: string, options?: TokenRequestOp
   const res = await fetchFn(tokenUrl.toString(), {
     method: "POST",
     credentials: "omit",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString(),
   });
 
   if (res.status === 400 || res.status === 401 || res.status === 403) {
-    await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+    await changeStoredSession(async () => {
+      if (isCurrentSession(generation)) await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+    });
     return null;
   }
   if (!res.ok) throw new Error("OAUTH_REFRESH_FAILED");
@@ -368,8 +395,10 @@ async function refreshAccessToken(refreshToken: string, options?: TokenRequestOp
     refreshToken: json.refresh_token ?? refreshToken,
     expiresAtMs: Date.now() + (json.expires_in ?? 900) * 1000,
   };
-  await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(rotated));
-  return rotated.accessToken;
+  await changeStoredSession(async () => {
+    if (isCurrentSession(generation)) await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(rotated));
+  });
+  return rotated;
 }
 
 /**
@@ -385,8 +414,9 @@ export async function getAccessTokenForService(
 }
 
 export async function fetchAppWorkspaces(signal?: AbortSignal): Promise<AppWorkspaceContext | null> {
+  const isCurrent = captureAppSession();
   const token = await getValidAccessToken();
-  if (!token) return null;
+  if (!token || !isCurrent()) return null;
 
   const res = await fetch(`${getIdentityBaseUrl()}/v1/me/workspaces`, {
     headers: { authorization: `Bearer ${token}` },
@@ -395,26 +425,28 @@ export async function fetchAppWorkspaces(signal?: AbortSignal): Promise<AppWorks
   });
   if (res.status === 401) return null;
   if (!res.ok) throw new Error(`Gagal memuat workspace (${res.status})`);
-  return (await res.json()) as AppWorkspaceContext;
+  const data = await res.json() as AppWorkspaceContext;
+  return isCurrent() ? data : null;
 }
 
 export function clearAppSession(options?: TokenRequestOptions): Promise<void> {
   if (!signOutInFlight) {
+    const refresh = refreshInFlight?.generation === sessionGeneration ? refreshInFlight.result : undefined;
     sessionGeneration++;
-    signOutInFlight = closeAppSession(options).finally(() => {
+    signOutInFlight = closeAppSession(options, refresh).finally(() => {
       signOutInFlight = null;
     });
   }
   return signOutInFlight;
 }
 
-async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
+async function closeAppSession(options?: TokenRequestOptions, refresh?: Promise<StoredTokenBundle | null>): Promise<void> {
   const fetchFn = options?.fetchImpl ?? fetch;
-  await refreshInFlight?.catch(() => undefined);
+  const rotated = await refresh?.catch(() => null);
   let bundle: StoredTokenBundle | null;
   try {
     bundle = await changeStoredSession(async () => {
-      const current = pendingLocalRevocation ?? await readTokenBundle();
+      const current = pendingLocalRevocation ?? rotated ?? await readTokenBundle();
       // Android may update the in-memory preferences before reporting a failed disk commit.
       pendingLocalRevocation = current;
       await clearPendingPkce(activeNativeRetryDeadline(await readPendingPkce()));

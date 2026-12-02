@@ -1,5 +1,6 @@
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { CafeWorkspace } from "@tampiloka/cafe-workspace";
-import { getAccessTokenForService, isTrustedServiceOrigin } from "../lib/auth";
+import { captureAppSession, getAccessTokenForService, isTrustedServiceOrigin } from "../lib/auth";
 import { nativeBridge } from "../lib/bridge";
 
 export interface ActiveServiceProps {
@@ -12,6 +13,7 @@ export interface ActiveServiceProps {
   serviceLabel: string;
   apiBaseUrl: string;
   roleLabel: string;
+  isScopeCurrent: () => boolean;
 }
 
 /**
@@ -28,7 +30,25 @@ export function ServiceWorkspaceHost({
   serviceLabel,
   apiBaseUrl,
   roleLabel,
+  isScopeCurrent,
 }: ActiveServiceProps) {
+  const mounted = useRef(false);
+  const [isSessionCurrent] = useState(captureAppSession);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const isActive = useCallback(
+    () => mounted.current && isScopeCurrent() && isSessionCurrent(),
+    [isScopeCurrent, isSessionCurrent],
+  );
+  const getAccessToken = useCallback(async () => {
+    if (!isActive()) throw new Error("Sesi atau outlet telah berubah.");
+    const token = await getAccessTokenForService(apiBaseUrl);
+    if (!isActive() || !token) throw new Error("Sesi untuk outlet ini sudah tidak aktif.");
+    return token;
+  }, [apiBaseUrl, isActive]);
+
   if (!isTrustedServiceOrigin(apiBaseUrl)) {
     return (
       <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-800">
@@ -48,9 +68,13 @@ export function ServiceWorkspaceHost({
         serviceInstanceId={serviceInstanceId}
         apiBaseUrl={apiBaseUrl}
         roleLabel={roleLabel}
-        getAccessToken={() => getAccessTokenForService(apiBaseUrl)}
-        onPrintReceipt={(payload) => nativeBridge.printReceipt(payload)}
-        onNotify={(payload) => nativeBridge.notify(payload)}
+        getAccessToken={getAccessToken}
+        onPrintReceipt={(payload) => {
+          if (isActive()) return nativeBridge.printReceipt(payload);
+        }}
+        onNotify={(payload) => {
+          if (isActive()) return nativeBridge.notify(payload);
+        }}
       />
     );
   }
