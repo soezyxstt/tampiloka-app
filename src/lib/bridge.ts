@@ -61,16 +61,25 @@ export function isNativeOAuthRetryUrl(url: string): boolean {
   return url === "tampiloka://auth/start";
 }
 
-export function watchNativeOAuthLinks(receive: (url: string) => void, readLaunchUrl: boolean) {
+export function watchNativeOAuthLinks(
+  receive: (url: string) => boolean | void | Promise<boolean>,
+  readLaunchUrl: boolean,
+) {
   let stopped = false;
   let initializing = readLaunchUrl;
   let unsubscribe: (() => void | Promise<void>) | undefined;
   const receivedDuringLaunch = new Set<string>();
+  const launchResults: Array<Promise<boolean | void>> = [];
+  function deliver(url: string) {
+    const result = receive(url);
+    if (initializing) launchResults.push(Promise.resolve(result));
+  }
+
   const ready = (async () => {
     unsubscribe = await subscribeToNativeOAuthCallbacks((url) => {
       if (stopped) return;
       if (initializing) receivedDuringLaunch.add(url);
-      receive(url);
+      deliver(url);
     });
     if (stopped) {
       await unsubscribe();
@@ -80,12 +89,15 @@ export function watchNativeOAuthLinks(receive: (url: string) => void, readLaunch
       const launchUrls = await readNativeOAuthCallbacks();
       if (!stopped) {
         for (const url of new Set(launchUrls)) {
-          if (!receivedDuringLaunch.has(url)) receive(url);
+          if (!receivedDuringLaunch.has(url)) deliver(url);
         }
       }
       initializing = false;
       receivedDuringLaunch.clear();
     }
+    const handled = (await Promise.all(launchResults)).includes(true);
+    launchResults.length = 0;
+    return handled;
   })();
   return {
     ready,

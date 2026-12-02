@@ -12,9 +12,11 @@ export function getDeviceLockGeneration(): number {
   return lockGeneration;
 }
 
-export async function lockOptedInSession(): Promise<boolean> {
+export async function lockOptedInSession(canLock: () => boolean = () => true): Promise<boolean> {
   if (detectAppPlatform() !== "capacitor") return false;
-  if ((await nativeBridge.getSecret(BIOMETRIC_KEY)) === "enabled" && !sessionLocked) {
+  const enabled = (await nativeBridge.getSecret(BIOMETRIC_KEY)) === "enabled";
+  if (!canLock()) return false;
+  if (enabled && !sessionLocked) {
     sessionLocked = true;
     lockGeneration++;
   }

@@ -51,7 +51,7 @@ jobs:
           pnpm test
           pnpm typecheck
           pnpm build
-      - name: Verify rendered kitchen actions and receipt
+      - name: Verify rendered kitchen, receipt, and biometric startup
         shell: bash
         run: |
           export CAFE_E2E_BROWSER="$(command -v google-chrome || command -v chromium)"
@@ -62,6 +62,7 @@ jobs:
           pnpm test:gula-padi
           cd ../tampiloka-app
           RECEIPT_SCREENSHOT="$CAFE_E2E_SCREENSHOTS/receipt.png" node scripts/verify-browser-receipt.mjs
+          COLD_REPLAY_SCREENSHOT="$CAFE_E2E_SCREENSHOTS/biometric-cold-replay.png" node scripts/verify-native-cold-replay.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: portal-review-screenshots

@@ -246,13 +246,13 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
     const pkceKey = "tampiloka.app.pkceRequest";
     try {
-      await restartPkceFromNativeLink();
+      await expect(restartPkceFromNativeLink()).resolves.toBe(true);
       const first = JSON.parse(store.get(pkceKey)!);
       const manual = await startPkceSystemBrowserLogin();
       expect(manual.state).not.toBe(first.state);
       const current = store.get(pkceKey);
 
-      await restartPkceFromNativeLink();
+      await expect(restartPkceFromNativeLink()).resolves.toBe(false);
       expect(openedUrls).toHaveLength(2);
       expect(store.get(pkceKey)).toBe(current);
 
@@ -262,10 +262,10 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
       );
       expect(JSON.parse(store.get(pkceKey)!)).toEqual({ nativeRetryUntilMs: first.nativeRetryUntilMs });
 
-      await restartPkceFromNativeLink();
+      await expect(restartPkceFromNativeLink()).resolves.toBe(false);
       expect(openedUrls).toHaveLength(2);
       clock.mockReturnValue(first.nativeRetryUntilMs + 1);
-      await restartPkceFromNativeLink();
+      await expect(restartPkceFromNativeLink()).resolves.toBe(true);
       expect(openedUrls).toHaveLength(3);
     } finally {
       clock.mockRestore();
@@ -405,6 +405,40 @@ describe("tampiloka-app OAuth 2.1 + PKCE lifecycle", () => {
     response.resolve(Response.json({ access_token: "late-7", refresh_token: "late-8" }));
     await expect(pending).rejects.toThrow("OAUTH_SESSION_CHANGED");
     expect(store.has("tampiloka.app.tokenBundle")).toBe(false);
+  });
+
+  it("clears and revokes an asynchronous token write already in progress at sign-out", async () => {
+    const { bridge, store } = createMemoryBridge();
+    const key = "tampiloka.app.tokenBundle";
+    const started = deferred<void>();
+    const finishWrite = deferred<void>();
+    const setSecret = bridge.setSecret;
+    bridge.setSecret = async (name, value) => {
+      if (name === key) {
+        started.resolve();
+        await finishWrite.promise;
+      }
+      await setSecret(name, value);
+    };
+    setNativeBridgeAdapter(bridge);
+    const { state } = await startPkceSystemBrowserLogin();
+    const pending = handleOAuthCallbackUrl(
+      `tampiloka://auth/callback?code=in-progress&state=${state}`,
+      { fetchImpl: async () => Response.json({ access_token: "fixture-access", refresh_token: "fixture-refresh" }) },
+    );
+    const rejected = expect(pending).rejects.toThrow("OAUTH_SESSION_CHANGED");
+    await started.promise;
+
+    const revoke = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+    const signedOut = clearAppSession({ fetchImpl: revoke });
+    finishWrite.resolve();
+    await Promise.all([signedOut, rejected]);
+
+    expect(store.has(key)).toBe(false);
+    expect(await getValidAccessToken()).toBeNull();
+    expect(revoke).toHaveBeenCalledOnce();
+    const requestBody = new URLSearchParams(String(revoke.mock.calls[0]?.[1]?.body ?? ""));
+    expect(requestBody.get("token")).toBe("fixture-refresh");
   });
 
   it("does not restore the previous PKCE request when a browser open fails after sign-out", async () => {

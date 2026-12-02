@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { restartPkceFromNativeLink } from "./auth";
+import { getValidAccessToken, handleOAuthCallbackUrl, restartPkceFromNativeLink } from "./auth";
 import {
   isNativeOAuthRetryUrl,
   resetNativeBridgeAdapter,
@@ -80,22 +80,60 @@ describe("native OAuth link delivery", () => {
       if (ordering === "live first") emit({ url: retryUrl });
       return { url: retryUrl };
     });
-    let attempt = Promise.resolve();
+    let attempt = Promise.resolve(false);
     const listener = watchNativeOAuthLinks((url) => {
-      if (isNativeOAuthRetryUrl(url)) attempt = restartPkceFromNativeLink();
+      if (isNativeOAuthRetryUrl(url)) {
+        attempt = restartPkceFromNativeLink();
+        return attempt;
+      }
     }, true);
-    await listener.ready;
-    await attempt;
+    expect(await listener.ready).toBe(true);
     const saved = stored.get("tampiloka.app.pkceRequest");
     expect(openAuthBrowser).toHaveBeenCalledOnce();
 
     // Deliver after the first browser open has settled and the App's in-flight guard would be clear.
     emit({ url: retryUrl });
-    await attempt;
+    expect(await attempt).toBe(false);
     expect(openAuthBrowser).toHaveBeenCalledOnce();
     expect(browserPlugin.close).toHaveBeenCalledOnce();
     expect(stored.get("tampiloka.app.pkceRequest")).toBe(saved);
     listener.stop();
+  });
+
+  it("resumes a saved session on cold remount when the launch URL replays a completed retry", async () => {
+    const stored = new Map<string, string>();
+    const openAuthBrowser = vi.fn(async (_url: string) => undefined);
+    setNativeBridgeAdapter({
+      platform: "capacitor",
+      async getSecret(key) { return stored.get(key) ?? null; },
+      async setSecret(key, value) { stored.set(key, value); },
+      async removeSecret(key) { stored.delete(key); },
+      openAuthBrowser,
+      async printReceipt() {},
+      async notify() {},
+    });
+    appPlugin.getLaunchUrl.mockResolvedValue({ url: retryUrl });
+    const retry = (url: string) => {
+      if (isNativeOAuthRetryUrl(url)) return restartPkceFromNativeLink();
+    };
+
+    const firstMount = watchNativeOAuthLinks(retry, true);
+    expect(await firstMount.ready).toBe(true);
+    const authorize = new URL(openAuthBrowser.mock.calls[0]![0]);
+    await handleOAuthCallbackUrl(
+      `tampiloka://auth/callback?code=fixture&state=${authorize.searchParams.get("state")}`,
+      { fetchImpl: async () => Response.json({ access_token: "active-session" }) },
+    );
+    firstMount.stop();
+    const marker = stored.get("tampiloka.app.pkceRequest");
+    expect(JSON.parse(marker!)).toEqual({ nativeRetryUntilMs: expect.any(Number) });
+
+    const coldRemount = watchNativeOAuthLinks(retry, true);
+    expect(await coldRemount.ready).toBe(false);
+    expect(await getValidAccessToken()).toBe("active-session");
+    expect(openAuthBrowser).toHaveBeenCalledOnce();
+    expect(stored.get("tampiloka.app.pkceRequest")).toBe(marker);
+    coldRemount.stop();
   });
 
   it("subscribes to warm retries without replaying the launch URL after initialization", async () => {

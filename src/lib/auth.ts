@@ -141,13 +141,14 @@ export async function startPkceSystemBrowserLogin(options?: PkceOptions) {
   return openPkceAttempt(generation, options, previous, activeNativeRetryDeadline(previous));
 }
 
-export async function restartPkceFromNativeLink(options?: PkceOptions): Promise<void> {
+export async function restartPkceFromNativeLink(options?: PkceOptions): Promise<boolean> {
   const generation = sessionGeneration;
   const previous = await readPendingPkce();
   // Cold-start and live delivery can replay the same link without a delivery ID.
   // Keep the marker through callback completion so a late replay cannot open a second browser.
-  if (activeNativeRetryDeadline(previous)) return;
+  if (activeNativeRetryDeadline(previous)) return false;
   await openPkceAttempt(generation, options, previous, Date.now() + NATIVE_RETRY_WINDOW_MS, true);
+  return true;
 }
 
 async function openPkceAttempt(
@@ -158,7 +159,7 @@ async function openPkceAttempt(
   retryInNativeBrowser = false,
 ): Promise<{ authorizeUrl: string; state: string }> {
   if (signOutInFlight || localRemovalFailed) throw new LocalSessionRemovalError();
-  if (generation !== sessionGeneration) throw new Error("OAUTH_SESSION_CHANGED");
+  requireCurrentSession(generation);
   const verifier = generateCodeVerifier();
   const challenge = await generateCodeChallenge(verifier);
   const state = generateOAuthState();
@@ -174,12 +175,12 @@ async function openPkceAttempt(
   });
 
   await changeBundle(async () => {
-    if (generation !== sessionGeneration) throw new Error("OAUTH_SESSION_CHANGED");
+    requireCurrentSession(generation);
     await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier, nativeRetryUntilMs }));
   });
   try {
     if (retryInNativeBrowser) await dismissNativeAuthBrowser().catch(() => undefined);
-    if (generation !== sessionGeneration) throw new Error("OAUTH_SESSION_CHANGED");
+    requireCurrentSession(generation);
     await nativeBridge.openAuthBrowser(authorizeUrl);
   } catch (error) {
     await changeBundle(async () => {
@@ -228,17 +229,18 @@ export async function handleOAuthCallbackUrl(
 
   const code = parsed.searchParams.get("code");
   const returnedState = parsed.searchParams.get("state");
-  const request = await readPendingPkce();
-  const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
-  const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
-
-  if (!returnedState || !expectedState || returnedState !== expectedState) {
-    throw new Error("OAUTH_STATE_MISMATCH");
-  }
-  await changeBundle(async () => {
-    if (generation !== sessionGeneration) throw new Error("OAUTH_SESSION_CHANGED");
+  const verifier = await changeBundle(async () => {
+    requireCurrentSession(generation);
+    const request = await readPendingPkce();
+    const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
+    if (!returnedState || !expectedState || returnedState !== expectedState) {
+      throw new Error("OAUTH_STATE_MISMATCH");
+    }
+    const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
     await clearPendingPkce(activeNativeRetryDeadline(request));
+    return verifier;
   });
+  requireCurrentSession(generation);
   if (parsed.searchParams.has("error")) {
     throw new Error("OAUTH_CALLBACK_ERROR");
   }
@@ -267,11 +269,11 @@ export async function handleOAuthCallbackUrl(
     expiresAtMs: Date.now() + (json.expires_in ?? 900) * 1000,
   };
   await changeBundle(async () => {
-    if (generation !== sessionGeneration || signOutInFlight) throw new Error("OAUTH_SESSION_CHANGED");
+    requireCurrentSession(generation);
     sessionGeneration++;
     await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(bundle));
   });
-  if (signOutInFlight || generation + 1 !== sessionGeneration) throw new Error("OAUTH_SESSION_CHANGED");
+  requireCurrentSession(generation + 1);
   return bundle;
 }
 
@@ -304,10 +306,16 @@ let signOutInFlight: Promise<void> | null = null;
 let pendingLocalRevocation: StoredTokenBundle | null = null;
 let localRemovalFailed = false;
 
-function changeBundle(work: () => Promise<void>): Promise<void> {
+function changeBundle<T>(work: () => Promise<T>): Promise<T> {
   const result = bundleMutation.then(work);
-  bundleMutation = result.catch(() => undefined);
+  bundleMutation = result.then(() => undefined, () => undefined);
   return result;
+}
+
+function requireCurrentSession(generation: number): void {
+  if (generation !== sessionGeneration || signOutInFlight || localRemovalFailed || pendingLocalRevocation) {
+    throw new Error("OAUTH_SESSION_CHANGED");
+  }
 }
 
 function sessionGuard() {
