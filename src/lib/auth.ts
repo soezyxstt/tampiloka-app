@@ -134,19 +134,23 @@ function activeNativeRetryDeadline(request: PendingPkce | null): number | undefi
 }
 
 export async function startPkceSystemBrowserLogin(options?: PkceOptions) {
+  const generation = sessionGeneration;
   const previous = await readPendingPkce();
-  return openPkceAttempt(options, previous, activeNativeRetryDeadline(previous));
+  return openPkceAttempt(generation, options, previous, activeNativeRetryDeadline(previous));
 }
 
-export async function restartPkceFromNativeLink(options?: PkceOptions): Promise<void> {
+export async function restartPkceFromNativeLink(options?: PkceOptions): Promise<boolean> {
+  const generation = sessionGeneration;
   const previous = await readPendingPkce();
   // Cold-start and live delivery can replay the same link without a delivery ID.
   // Keep the marker through callback completion so a late replay cannot open a second browser.
-  if (activeNativeRetryDeadline(previous)) return;
-  await openPkceAttempt(options, previous, Date.now() + NATIVE_RETRY_WINDOW_MS, true);
+  if (activeNativeRetryDeadline(previous)) return false;
+  await openPkceAttempt(generation, options, previous, Date.now() + NATIVE_RETRY_WINDOW_MS, true);
+  return true;
 }
 
 async function openPkceAttempt(
+  generation: number,
   options: PkceOptions | undefined,
   previous: PendingPkce | null,
   nativeRetryUntilMs: number | undefined,
@@ -167,15 +171,20 @@ async function openPkceAttempt(
     state,
   });
 
-  await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier, nativeRetryUntilMs }));
+  await changeStoredSession(async () => {
+    requireCurrentSession(generation);
+    await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify({ state, verifier, nativeRetryUntilMs }));
+  });
   try {
     if (retryInNativeBrowser) await dismissNativeAuthBrowser().catch(() => undefined);
+    requireCurrentSession(generation);
     await nativeBridge.openAuthBrowser(authorizeUrl);
   } catch (error) {
-    const restore = previous
-      ? nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify(previous))
-      : nativeBridge.removeSecret(PKCE_REQUEST_KEY);
-    await restore.catch(() => undefined);
+    await changeStoredSession(async () => {
+      if (generation !== sessionGeneration || (await readPendingPkce())?.state !== state) return;
+      if (previous) await nativeBridge.setSecret(PKCE_REQUEST_KEY, JSON.stringify(previous));
+      else await nativeBridge.removeSecret(PKCE_REQUEST_KEY);
+    }).catch(() => undefined);
     throw error;
   }
   return { authorizeUrl, state };
@@ -201,6 +210,7 @@ export async function handleOAuthCallbackUrl(
   },
 ): Promise<StoredTokenBundle> {
   if (signOutInFlight || pendingLocalRevocation) throw new LocalSessionRemovalError();
+  const generation = sessionGeneration;
   const redirectUri = options?.redirectUri ?? getOAuthRedirectUri();
   if (!isOAuthCallbackUrl(callbackUrl, redirectUri)) {
     throw new Error("OAUTH_UNEXPECTED_CALLBACK");
@@ -215,14 +225,18 @@ export async function handleOAuthCallbackUrl(
 
   const code = parsed.searchParams.get("code");
   const returnedState = parsed.searchParams.get("state");
-  const request = await readPendingPkce();
-  const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
-  const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
-
-  if (!returnedState || !expectedState || returnedState !== expectedState) {
-    throw new Error("OAUTH_STATE_MISMATCH");
-  }
-  await clearPendingPkce(activeNativeRetryDeadline(request));
+  const verifier = await changeStoredSession(async () => {
+    requireCurrentSession(generation);
+    const request = await readPendingPkce();
+    const expectedState = request?.state ?? await nativeBridge.getSecret(OAUTH_STATE_KEY);
+    if (!returnedState || !expectedState || returnedState !== expectedState) {
+      throw new Error("OAUTH_STATE_MISMATCH");
+    }
+    const verifier = request?.verifier ?? await nativeBridge.getSecret(PKCE_VERIFIER_KEY);
+    await clearPendingPkce(activeNativeRetryDeadline(request));
+    return verifier;
+  });
+  requireCurrentSession(generation);
   if (parsed.searchParams.has("error")) {
     throw new Error("OAUTH_CALLBACK_ERROR");
   }
@@ -250,7 +264,11 @@ export async function handleOAuthCallbackUrl(
     refreshToken: json.refresh_token,
     expiresAtMs: Date.now() + (json.expires_in ?? 900) * 1000,
   };
-  await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(bundle));
+  await changeStoredSession(async () => {
+    requireCurrentSession(generation);
+    await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(bundle));
+  });
+  requireCurrentSession(generation);
   return bundle;
 }
 
@@ -276,9 +294,23 @@ export class LocalSessionRemovalError extends Error {
   }
 }
 
+let sessionGeneration = 0;
+let storedSessionMutation = Promise.resolve();
 let refreshInFlight: Promise<string | null> | null = null;
 let signOutInFlight: Promise<void> | null = null;
 let pendingLocalRevocation: StoredTokenBundle | null = null;
+
+function changeStoredSession<T>(work: () => Promise<T>): Promise<T> {
+  const result = storedSessionMutation.then(work);
+  storedSessionMutation = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+function requireCurrentSession(generation: number) {
+  if (generation !== sessionGeneration || signOutInFlight || pendingLocalRevocation) {
+    throw new Error("OAUTH_SESSION_CHANGED");
+  }
+}
 
 export async function getValidAccessToken(options?: TokenRequestOptions): Promise<string | null> {
   if (signOutInFlight || pendingLocalRevocation) return null;
@@ -366,9 +398,12 @@ export async function fetchAppWorkspaces(): Promise<AppWorkspaceContext | null> 
 }
 
 export function clearAppSession(options?: TokenRequestOptions): Promise<void> {
-  signOutInFlight ??= closeAppSession(options).finally(() => {
-    signOutInFlight = null;
-  });
+  if (!signOutInFlight) {
+    sessionGeneration++;
+    signOutInFlight = closeAppSession(options).finally(() => {
+      signOutInFlight = null;
+    });
+  }
   return signOutInFlight;
 }
 
@@ -377,11 +412,14 @@ async function closeAppSession(options?: TokenRequestOptions): Promise<void> {
   await refreshInFlight?.catch(() => undefined);
   let bundle: StoredTokenBundle | null;
   try {
-    bundle = pendingLocalRevocation ?? await readTokenBundle();
-    // Android may update the in-memory preferences before reporting a failed disk commit.
-    pendingLocalRevocation = bundle;
-    await clearPendingPkce(activeNativeRetryDeadline(await readPendingPkce()));
-    await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+    bundle = await changeStoredSession(async () => {
+      const current = pendingLocalRevocation ?? await readTokenBundle();
+      // Android may update the in-memory preferences before reporting a failed disk commit.
+      pendingLocalRevocation = current;
+      await clearPendingPkce(activeNativeRetryDeadline(await readPendingPkce()));
+      await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
+      return current;
+    });
   } catch {
     throw new LocalSessionRemovalError();
   }

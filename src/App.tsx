@@ -31,7 +31,7 @@ export function App() {
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
   const initialized = useRef(false);
-  const loginAttempt = useRef<Promise<void> | null>(null);
+  const loginAttempt = useRef<Promise<boolean | null> | null>(null);
   const callback = useRef<{ url: string; done: Promise<void> } | null>(null);
 
   const load = useCallback(async () => {
@@ -64,10 +64,12 @@ export function App() {
       setError(null);
       setStarting(true);
       try {
-        if (retryInNativeBrowser) await restartPkceFromNativeLink();
-        else await startPkceSystemBrowserLogin();
+        if (retryInNativeBrowser) return await restartPkceFromNativeLink();
+        await startPkceSystemBrowserLogin();
+        return true;
       } catch {
         setError("Proses masuk tidak dapat dimulai. Coba lagi.");
+        return null;
       } finally {
         setStarting(false);
         loginAttempt.current = null;
@@ -133,21 +135,22 @@ export function App() {
 
     let cancelled = false;
     const redirectUri = getOAuthRedirectUri();
-    let receivedLaunchLink = false;
     const listener = watchNativeOAuthLinks((url) => {
       if (isNativeOAuthRetryUrl(url)) {
-        receivedLaunchLink = true;
-        if (!initialized.current && !callback.current) setLoading(false);
-        void startLogin(true);
-      } else if (isOAuthCallbackUrl(url, redirectUri)) {
-        receivedLaunchLink = true;
+        return startLogin(true).then((opened) => {
+          if (opened !== false && !cancelled && !initialized.current && !callback.current) setLoading(false);
+          return opened !== false;
+        });
+      }
+      if (isOAuthCallbackUrl(url, redirectUri)) {
         void receiveCallback(url);
+        return true;
       }
     }, !initialized.current);
-    void listener.ready.then(async () => {
+    void listener.ready.then(async (handledLaunchLink) => {
       if (cancelled || initialized.current) return;
       initialized.current = true;
-      if (!receivedLaunchLink && !callback.current && !loginAttempt.current) await load();
+      if (!handledLaunchLink && !callback.current && !loginAttempt.current) await load();
     }).catch(() => {
       if (cancelled) return;
       setError("Aplikasi tidak dapat menerima hasil masuk dari browser.");
