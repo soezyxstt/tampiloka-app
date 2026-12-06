@@ -1,0 +1,169 @@
+name: Deploy Portal production
+
+# Manual only. This workflow has no push or pull_request trigger, so merging
+# to main never deploys production by itself. A production deployment needs
+# all three gates: workflow_dispatch from main, confirm_production=true,
+# and approval/configuration of the GitHub `production` environment.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_production:
+        description: Confirm deployment to Portal production (app.tampiloka.site)
+        type: boolean
+        required: true
+        default: false
+      core_ref:
+        description: Tampiloka Core ref for a coordinated build
+        type: string
+      cafe_ref:
+        description: Tampiloka Cafe ref for a coordinated build
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portal-production
+  cancel-in-progress: false
+
+env:
+  TAMPILOKA_CORE_REF: ${{ inputs.core_ref || '2bb4fe5042c46f8fb10319b1dbcd79f68cca032f' }}
+  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || 'aecf4f4da2da66a4c809c04a21e8fd08240967d8' }}
+
+jobs:
+  verify:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_production == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Verify the production deployment gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          ref: ${{ env.TAMPILOKA_CORE_REF }}
+          path: tampiloka-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          ref: ${{ env.TAMPILOKA_CAFE_REF }}
+          path: tampiloka-cafe
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: tampiloka-app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: tampiloka-app/pnpm-lock.yaml
+      - name: Build shared workspace packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+      - name: Test, typecheck and build Portal for production
+        working-directory: tampiloka-app
+        env:
+          VITE_IDENTITY_BASE_URL: ${{ vars.VITE_IDENTITY_BASE_URL || 'https://auth.tampiloka.site' }}
+          VITE_OAUTH_CLIENT_ID: ${{ vars.VITE_OAUTH_CLIENT_ID || 'tampiloka-app' }}
+          VITE_OAUTH_REDIRECT_URI: ${{ vars.VITE_OAUTH_REDIRECT_URI || 'https://app.tampiloka.site/auth/callback' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm typecheck
+          pnpm build --mode production
+      - name: Dry-run the production deployment
+        working-directory: tampiloka-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm dlx cf@1.0.0-beta.29 deploy ./dist --mode production --dry-run
+      - name: Save the verified Portal build for deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: portal-production-dist-${{ github.sha }}
+          path: tampiloka-app/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_production == true }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          ref: ${{ env.TAMPILOKA_CORE_REF }}
+          path: tampiloka-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          ref: ${{ env.TAMPILOKA_CAFE_REF }}
+          path: tampiloka-cafe
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: tampiloka-app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: tampiloka-app/pnpm-lock.yaml
+      - name: Install Portal dependencies for the deployment config
+        working-directory: tampiloka-app
+        run: pnpm install --frozen-lockfile
+      - name: Download the verified Portal build
+        uses: actions/download-artifact@v4
+        with:
+          name: portal-production-dist-${{ github.sha }}
+          path: tampiloka-app/dist
+      - name: Deploy Portal production (tampiloka-app)
+        working-directory: tampiloka-app
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::Set CLOUDFLARE_API_TOKEN in the production environment"; exit 1; }
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "::error::Set CLOUDFLARE_ACCOUNT_ID in the production environment"; exit 1; }
+          pnpm dlx cf@1.0.0-beta.29 deploy ./dist --mode production --no-provision
+      - name: Smoke check the production deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+          for route in "" "auth/start" "auth/callback"; do
+            url="https://app.tampiloka.site/$route"
+            status=""
+            ok=false
+            for attempt in 1 2 3 4 5; do
+              status="$(curl --silent --max-time 15 -o /dev/null -w '%{http_code}' "$url" || true)"
+              if [ "$status" = "200" ]; then ok=true; break; fi
+              sleep 2
+            done
+            if [ "$ok" != "true" ]; then
+              echo "::error::Smoke check failed for $url (HTTP ${status:-none})"
+              exit 1
+            fi
+            echo "OK $url -> 200"
+          done
