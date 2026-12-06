@@ -28,7 +28,7 @@ concurrency:
 
 env:
   TAMPILOKA_CORE_REF: ${{ inputs.core_ref || '2bb4fe5042c46f8fb10319b1dbcd79f68cca032f' }}
-  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || 'aecf4f4da2da66a4c809c04a21e8fd08240967d8' }}
+  TAMPILOKA_CAFE_REF: ${{ inputs.cafe_ref || '4ff35ce0533c85723ae405598a96809e97044bc8' }}
 
 jobs:
   verify:
