@@ -2,7 +2,10 @@ use keyring::Entry;
 use std::fs;
 use std::process::Command;
 use tauri::Manager;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+#[cfg(desktop)]
+use tauri_plugin_updater::UpdaterExt;
 
 const KEYRING_SERVICE: &str = "site.tampiloka.app";
 
@@ -119,41 +122,50 @@ fn tampiloka_print_receipt(payload: serde_json::Value) -> Result<(), String> {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct NotificationPayload {
+    title: String,
+    body: String,
+}
+
 #[tauri::command]
-fn tampiloka_notify(payload: serde_json::Value) -> Result<(), String> {
-    let title = payload
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Tampiloka");
-    let body = payload.get("body").and_then(|v| v.as_str()).unwrap_or("");
+fn tampiloka_notify(app: tauri::AppHandle, payload: NotificationPayload) -> Result<(), String> {
+    app.notification()
+        .builder()
+        .title(payload.title)
+        .body(payload.body)
+        .show()
+        .map_err(|_| "NOTIFY_UNAVAILABLE".into())
+}
 
-    #[cfg(target_os = "windows")]
-    let status = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode('{}')) | Out-Null; $t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode('{}')) | Out-Null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Tampiloka').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
-                title.replace('\'', "''"),
-                body.replace('\'', "''")
-            ),
-        ])
-        .status();
-    #[cfg(target_os = "macos")]
-    let status = Command::new("osascript")
-        .args([
-            "-e",
-            &format!("display notification \"{body}\" with title \"{title}\""),
-        ])
-        .status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("notify-send").args([title, body]).status();
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("NOTIFY_FAILED (exit {:?})", s.code())),
-        Err(e) => Err(format!("NOTIFY_UNAVAILABLE: {e}")),
+#[cfg(desktop)]
+async fn check_update(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    if option_env!("TAMPILOKA_UPDATER_PUBLIC_KEY").filter(|key| !key.trim().is_empty()).is_none() {
+        return Err("Kanal pembaruan bertanda tangan belum dikonfigurasi.".into());
     }
+    let updater = app.updater_builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| "Kanal pembaruan tidak valid.".to_owned())?;
+    updater.check().await.map_err(|_| "Pembaruan belum dapat diperiksa.".into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn tampiloka_check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    Ok(check_update(&app).await?.map(|release| release.version))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn tampiloka_install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    let update = check_update(&app).await?
+        .filter(|release| release.version == version)
+        .ok_or_else(|| "Versi pembaruan telah berubah. Periksa ulang.".to_owned())?;
+    update.download_and_install(|_, _| {}, || {}).await
+        .map_err(|_| "Pembaruan bertanda tangan belum dapat dipasang.".to_owned())?;
+    app.request_restart();
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -166,10 +178,17 @@ pub fn run() {
             let _ = window.set_focus();
         }
     }));
+    #[cfg(desktop)]
+    let builder = if let Some(key) = option_env!("TAMPILOKA_UPDATER_PUBLIC_KEY").filter(|key| !key.trim().is_empty()) {
+        builder.plugin(tauri_plugin_updater::Builder::new().pubkey(key).build())
+    } else {
+        builder
+    };
 
     builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             tampiloka_secure_get,
             tampiloka_secure_set,
@@ -177,6 +196,8 @@ pub fn run() {
             tampiloka_open_auth_browser,
             tampiloka_print_receipt,
             tampiloka_notify,
+            tampiloka_check_update,
+            tampiloka_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tampiloka desktop application");
