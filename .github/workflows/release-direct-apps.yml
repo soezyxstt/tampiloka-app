@@ -1,0 +1,379 @@
+name: Release direct-distribution apps
+
+# Manual only — no push or pull_request trigger, so merging to main never
+# builds a signed release by itself. A run needs all gates:
+# workflow_dispatch from main, the production environment
+# (protected by required_reviewers), and the dispatch inputs below.
+# By default this produces workflow artifacts only; attaching them to a
+# GitHub Release additionally requires publish_github_release=true.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag for the direct-distribution release (for example v0.3.0)
+        type: string
+        required: true
+      enable_native_push:
+        description: Enable native push in the Android web bundle (VITE_NATIVE_PUSH_ENABLED)
+        type: boolean
+        required: true
+        default: true
+      publish_github_release:
+        description: Attach the signed artifacts to a draft GitHub Release for this tag
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tampiloka-direct-release
+  cancel-in-progress: false
+
+env:
+  TAMPILOKA_CORE_REF: b39845eee493f2e046890e8e3948f95c0065e154
+  TAMPILOKA_CAFE_REF: 4ff35ce0533c85723ae405598a96809e97044bc8
+
+jobs:
+  android-release-apk:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          ref: ${{ env.TAMPILOKA_CORE_REF }}
+          path: tampiloka-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          ref: ${{ env.TAMPILOKA_CAFE_REF }}
+          path: tampiloka-cafe
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: tampiloka-app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: tampiloka-app/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build shared workspace packages and install the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+          cd ../tampiloka-app && pnpm install --frozen-lockfile
+      - name: Build web bundle for production
+        working-directory: tampiloka-app
+        env:
+          VITE_IDENTITY_BASE_URL: ${{ vars.VITE_IDENTITY_BASE_URL || 'https://auth.tampiloka.site' }}
+          VITE_OAUTH_CLIENT_ID: ${{ vars.VITE_OAUTH_CLIENT_ID || 'tampiloka-app' }}
+          VITE_OAUTH_REDIRECT_URI: ${{ vars.VITE_OAUTH_REDIRECT_URI || 'https://app.tampiloka.site/auth/callback' }}
+          VITE_NATIVE_PUSH_ENABLED: ${{ inputs.enable_native_push }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm build --mode production
+      - name: Generate the Capacitor Android project
+        working-directory: tampiloka-app
+        env:
+          TAMPILOKA_MOBILE_BUILD_NUMBER: ${{ vars.TAMPILOKA_MOBILE_BUILD_NUMBER || '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm exec cap add android
+          # configure-native.mjs imports android/configure-callback.mjs; the
+          # explicit second run keeps the deep-link callback step visible
+          # and is idempotent.
+          node scripts/configure-native.mjs android
+          node android/configure-callback.mjs
+          pnpm exec cap sync android
+      - name: Install Firebase google-services.json if configured
+        working-directory: tampiloka-app
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -n "${ANDROID_GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            mkdir -p native/android/app
+            umask 077
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" | base64 -d > native/android/app/google-services.json
+            chmod 0600 native/android/app/google-services.json
+            echo "Installed google-services.json from the production secret (contents not printed)."
+          else
+            echo "::warning::ANDROID_GOOGLE_SERVICES_JSON_BASE64 is not set; continuing without Firebase configuration."
+          fi
+      - name: Build the unsigned release APK
+        working-directory: tampiloka-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd native/android && ./gradlew assembleRelease
+      # The upload keystore is decoded only immediately before signing, to
+      # minimise how long it exists on the runner. Passwords are handed to
+      # apksigner strictly through env: references, never on argv.
+      - name: Decode the upload keystore
+        env:
+          ANDROID_UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          test -n "${ANDROID_UPLOAD_KEYSTORE_BASE64:-}" || { echo "::error::ANDROID_UPLOAD_KEYSTORE_BASE64 is not set in the production environment"; exit 1; }
+          umask 077
+          printf '%s' "$ANDROID_UPLOAD_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.p12"
+          chmod 0600 "$RUNNER_TEMP/upload.p12"
+          test -s "$RUNNER_TEMP/upload.p12"
+      - name: Align, sign and verify the release APK
+        working-directory: tampiloka-app
+        env:
+          ANDROID_UPLOAD_KEY_ALIAS: ${{ vars.ANDROID_UPLOAD_KEY_ALIAS || 'tampiloka-upload' }}
+          ANDROID_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          test -n "${ANDROID_UPLOAD_KEY_ALIAS:-}" || { echo "::error::ANDROID_UPLOAD_KEY_ALIAS is not set"; exit 1; }
+          test -n "${ANDROID_UPLOAD_KEYSTORE_PASSWORD:-}" || { echo "::error::ANDROID_UPLOAD_KEYSTORE_PASSWORD is not set in the production environment"; exit 1; }
+          test -n "${ANDROID_UPLOAD_KEY_PASSWORD:-}" || { echo "::error::ANDROID_UPLOAD_KEY_PASSWORD is not set in the production environment"; exit 1; }
+          test -s "$RUNNER_TEMP/upload.p12" || { echo "::error::Upload keystore was not decoded"; exit 1; }
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          test -n "$BUILD_TOOLS_DIR" || { echo "::error::No Android build-tools found"; exit 1; }
+          export PATH="$BUILD_TOOLS_DIR:$PATH"
+          mapfile -t RELEASE_APKS < <(find native/android/app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort)
+          test "${#RELEASE_APKS[@]}" -gt 0 || { echo "::error::assembleRelease produced no APK"; exit 1; }
+          UNSIGNED_APK="${RELEASE_APKS[0]}"
+          echo "Signing $UNSIGNED_APK"
+          mkdir -p release-output
+          ALIGNED_APK="$RUNNER_TEMP/tampiloka-android-release-aligned.apk"
+          SIGNED_APK="$PWD/release-output/tampiloka-android-release.apk"
+          zipalign -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          apksigner sign --ks "$RUNNER_TEMP/upload.p12" --ks-type PKCS12 --ks-key-alias "$ANDROID_UPLOAD_KEY_ALIAS" --ks-pass env:ANDROID_UPLOAD_KEYSTORE_PASSWORD --key-pass env:ANDROID_UPLOAD_KEY_PASSWORD --out "$SIGNED_APK" "$ALIGNED_APK"
+          apksigner verify "$SIGNED_APK"
+          apksigner verify --print-certs "$SIGNED_APK" > "$RUNNER_TEMP/apksigner-certs.txt"
+          grep "certificate SHA-256 digest" "$RUNNER_TEMP/apksigner-certs.txt"
+      - name: Delete the upload keystore from the runner
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          rm -f "$RUNNER_TEMP/upload.p12" "$RUNNER_TEMP/tampiloka-android-release-aligned.apk" "$RUNNER_TEMP/apksigner-certs.txt"
+      - name: Generate SHA256SUMS for the signed APK
+        working-directory: tampiloka-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-output
+          sha256sum tampiloka-android-release.apk > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tampiloka-android-release-apk
+          path: |
+            tampiloka-app/release-output/tampiloka-android-release.apk
+            tampiloka-app/release-output/SHA256SUMS
+          if-no-files-found: error
+
+  windows-desktop-release:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tampiloka-app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-core
+          ref: ${{ env.TAMPILOKA_CORE_REF }}
+          path: tampiloka-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: soezyxstt/tampiloka-cafe
+          ref: ${{ env.TAMPILOKA_CAFE_REF }}
+          path: tampiloka-cafe
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: tampiloka-app/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: tampiloka-app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build shared workspace packages and install the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tampiloka-core && pnpm install && pnpm build
+          cd ../tampiloka-cafe && pnpm install && pnpm build:workspace-ui
+          cd ../tampiloka-app && pnpm install --frozen-lockfile
+      - name: Build web bundle for production
+        working-directory: tampiloka-app
+        env:
+          VITE_IDENTITY_BASE_URL: ${{ vars.VITE_IDENTITY_BASE_URL || 'https://auth.tampiloka.site' }}
+          VITE_OAUTH_CLIENT_ID: ${{ vars.VITE_OAUTH_CLIENT_ID || 'tampiloka-app' }}
+          VITE_OAUTH_REDIRECT_URI: ${{ vars.VITE_OAUTH_REDIRECT_URI || 'https://app.tampiloka.site/auth/callback' }}
+          VITE_NATIVE_PUSH_ENABLED: ${{ inputs.enable_native_push }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          pnpm build --mode production
+      # build-signed-desktop.mjs injects the updater pubkey/endpoint config
+      # and createUpdaterArtifacts; Tauri reads the signing key/password
+      # from the environment. Secret values are never printed or echoed.
+      - name: Build the signed Tauri desktop release with the updater
+        working-directory: tampiloka-app
+        env:
+          VITE_IDENTITY_BASE_URL: ${{ vars.VITE_IDENTITY_BASE_URL || 'https://auth.tampiloka.site' }}
+          VITE_OAUTH_CLIENT_ID: ${{ vars.VITE_OAUTH_CLIENT_ID || 'tampiloka-app' }}
+          VITE_OAUTH_REDIRECT_URI: ${{ vars.VITE_OAUTH_REDIRECT_URI || 'https://app.tampiloka.site/auth/callback' }}
+          VITE_NATIVE_PUSH_ENABLED: ${{ inputs.enable_native_push }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAMPILOKA_UPDATER_PUBLIC_KEY: ${{ vars.TAMPILOKA_UPDATER_PUBLIC_KEY }}
+          TAMPILOKA_UPDATER_ENDPOINT: ${{ vars.TAMPILOKA_UPDATER_ENDPOINT || 'https://github.com/soezyxstt/tampiloka-app/releases/latest/download/latest.json' }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          test -n "${TAURI_SIGNING_PRIVATE_KEY:-}" || { echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set in the production environment"; exit 1; }
+          test -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" || { echo "::error::TAURI_SIGNING_PRIVATE_KEY_PASSWORD is not set in the production environment"; exit 1; }
+          test -n "${TAMPILOKA_UPDATER_PUBLIC_KEY:-}" || { echo "::error::TAMPILOKA_UPDATER_PUBLIC_KEY is not set in the production environment"; exit 1; }
+          test -n "${TAMPILOKA_UPDATER_ENDPOINT:-}" || { echo "::error::TAMPILOKA_UPDATER_ENDPOINT is not set"; exit 1; }
+          pnpm build:desktop:signed --bundles nsis
+      - name: Stage the Windows installer, updater artifacts and SHA256SUMS
+        working-directory: tampiloka-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          NSIS_DIR="src-tauri/target/release/bundle/nsis"
+          test -d "$NSIS_DIR" || { echo "::error::Tauri NSIS bundle directory was not produced"; exit 1; }
+          installers=("$NSIS_DIR"/*.exe)
+          signatures=("$NSIS_DIR"/*.sig)
+          updater_zips=("$NSIS_DIR"/*.nsis.zip)
+          test "${#installers[@]}" -gt 0 || { echo "::error::No NSIS installer (.exe) was produced"; exit 1; }
+          test "${#signatures[@]}" -gt 0 || { echo "::error::No updater signature (.sig) was produced"; exit 1; }
+          mkdir -p release-output
+          cp "${installers[@]}" release-output/
+          cp "${signatures[@]}" release-output/
+          if [ "${#updater_zips[@]}" -gt 0 ]; then
+            cp "${updater_zips[@]}" release-output/
+          fi
+          LATEST_JSON="$(find src-tauri/target/release/bundle -name 'latest.json' -type f | head -n 1)"
+          if [ -n "$LATEST_JSON" ]; then
+            cp "$LATEST_JSON" release-output/latest.json
+          fi
+          cd release-output
+          files=()
+          for f in *.exe *.nsis.zip *.sig latest.json; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          test "${#files[@]}" -gt 0 || { echo "::error::No Windows release artifacts to stage"; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tampiloka-windows-release
+          path: tampiloka-app/release-output
+          if-no-files-found: error
+
+  publish-release:
+    if: ${{ github.ref == 'refs/heads/main' && inputs.publish_github_release == true }}
+    needs: [android-release-apk, windows-desktop-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tampiloka-android-release-apk
+          path: downloaded/android-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: tampiloka-windows-release
+          path: downloaded/windows-release
+      - name: Stage the GitHub Release assets and a combined SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          shopt -s nullglob
+          test -n "${RELEASE_TAG:-}" || { echo "::error::release_tag input is empty"; exit 1; }
+          printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$' || { echo "::error::release_tag must look like v0.3.0"; exit 1; }
+          apk_files=(downloaded/android-release/*.apk)
+          installer_files=(downloaded/windows-release/*.exe)
+          signature_files=(downloaded/windows-release/*.sig)
+          test "${#apk_files[@]}" -gt 0 || { echo "::error::No signed Android APK artifact was downloaded"; exit 1; }
+          test "${#installer_files[@]}" -gt 0 || { echo "::error::No Windows installer artifact was downloaded"; exit 1; }
+          test "${#signature_files[@]}" -gt 0 || { echo "::error::No updater signature artifact was downloaded"; exit 1; }
+          mkdir -p release-assets
+          cp "${apk_files[@]}" release-assets/
+          cp "${installer_files[@]}" release-assets/
+          cp "${signature_files[@]}" release-assets/
+          updater_zips=(downloaded/windows-release/*.nsis.zip)
+          if [ "${#updater_zips[@]}" -gt 0 ]; then
+            cp "${updater_zips[@]}" release-assets/
+          fi
+          if [ -f downloaded/windows-release/latest.json ]; then
+            cp downloaded/windows-release/latest.json release-assets/latest.json
+          fi
+          cd release-assets
+          files=()
+          for f in *.apk *.exe *.nsis.zip *.sig latest.json; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          test "${#files[@]}" -gt 0 || { echo "::error::No release assets to publish"; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or update the draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set +x
+          set -euo pipefail
+          test -n "${RELEASE_TAG:-}" || { echo "::error::release_tag input is empty"; exit 1; }
+          cd release-assets
+          files=()
+          for f in *.apk *.exe *.nsis.zip *.sig latest.json SHA256SUMS; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          test "${#files[@]}" -gt 0 || { echo "::error::No release assets to publish"; exit 1; }
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; updating its assets."
+            gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${files[@]}" --repo "$REPO" --target main --title "Tampiloka $RELEASE_TAG" --notes "Direct-distribution release built by the Release direct-distribution apps workflow. Download the signed Android APK or the Windows NSIS installer, then verify SHA256SUMS before installing." --draft
+          fi
