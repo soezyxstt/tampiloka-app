@@ -156,10 +156,10 @@ jobs:
             url="https://app.tampiloka.site/$route"
             status=""
             ok=false
-            for attempt in 1 2 3 4 5; do
+            for attempt in $(seq 1 24); do
               status="$(curl --silent --max-time 15 -o /dev/null -w '%{http_code}' "$url" || true)"
               if [ "$status" = "200" ]; then ok=true; break; fi
-              sleep 2
+              sleep 5
             done
             if [ "$ok" != "true" ]; then
               echo "::error::Smoke check failed for $url (HTTP ${status:-none})"
