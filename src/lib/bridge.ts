@@ -48,7 +48,7 @@ export async function subscribeToNativeOAuthCallbacks(
 ): Promise<() => void | Promise<void>> {
   const g = getRuntimeGlobal();
   const tauri = g.__TAURI__?.deepLink;
-  if (tauri) return tauri.onOpenUrl((urls) => urls.forEach(callback));
+  if (tauri) return tauri.onOpenUrl((urls) => new Set(urls).forEach(callback));
   if (detectAppPlatform() === "capacitor") {
     const { App } = await import("@capacitor/app");
     const listener = await App.addListener("appUrlOpen", ({ url }) => callback(url));
@@ -108,14 +108,26 @@ export function watchNativeOAuthLinks(
   };
 }
 
+let cachedCapacitorStorage: Promise<{
+  plugin: typeof import("capacitor-secure-storage-plugin").SecureStoragePlugin;
+}> | null = null;
+
 async function capacitorSecureStorage() {
-  const { SecureStoragePlugin } = await import("capacitor-secure-storage-plugin");
-  const { value } = await SecureStoragePlugin.getPlatform();
-  if (value !== "android" && value !== "ios") {
-    throw new Error("SECURE_STORAGE_UNAVAILABLE");
+  if (!cachedCapacitorStorage) {
+    cachedCapacitorStorage = (async () => {
+      const { SecureStoragePlugin } = await import("capacitor-secure-storage-plugin");
+      const { value } = await SecureStoragePlugin.getPlatform();
+      if (value !== "android" && value !== "ios") {
+        throw new Error("SECURE_STORAGE_UNAVAILABLE");
+      }
+      // Capacitor proxies expose a synthetic `then` method. Keep it out of promise resolution.
+      return { plugin: SecureStoragePlugin };
+    })().catch((error) => {
+      cachedCapacitorStorage = null;
+      throw error;
+    });
   }
-  // Capacitor proxies expose a synthetic `then` method. Keep it out of promise resolution.
-  return { plugin: SecureStoragePlugin };
+  return cachedCapacitorStorage;
 }
 
 function isMissingCapacitorSecret(error: unknown): boolean {
@@ -189,7 +201,12 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (typeof sessionStorage !== "undefined") {
-        return sessionStorage.getItem(key) ?? webMemorySecrets.get(key) ?? null;
+        try {
+          const stored = sessionStorage.getItem(key);
+          if (stored !== null) return stored;
+        } catch {
+          // Fall back to in-memory store when sessionStorage is unavailable.
+        }
       }
       return webMemorySecrets.get(key) ?? null;
     },
@@ -216,10 +233,14 @@ function createDefaultBridge(): NativeBridgeAdapter {
         return;
       }
 
-      webMemorySecrets.set(key, value);
       if (typeof sessionStorage !== "undefined") {
-        sessionStorage.setItem(key, value);
+        try {
+          sessionStorage.setItem(key, value);
+        } catch {
+          // Fall back to in-memory store when sessionStorage is blocked or full.
+        }
       }
+      webMemorySecrets.set(key, value);
     },
 
     async removeSecret(key: string): Promise<void> {
@@ -242,10 +263,14 @@ function createDefaultBridge(): NativeBridgeAdapter {
         return;
       }
 
-      webMemorySecrets.delete(key);
       if (typeof sessionStorage !== "undefined") {
-        sessionStorage.removeItem(key);
+        try {
+          sessionStorage.removeItem(key);
+        } catch {
+          // Ignore storage removal errors when sessionStorage is unavailable.
+        }
       }
+      webMemorySecrets.delete(key);
     },
 
     async openAuthBrowser(url: string): Promise<void> {
@@ -304,6 +329,11 @@ function createDefaultBridge(): NativeBridgeAdapter {
 }
 
 let activeBridge: NativeBridgeAdapter = createDefaultBridge();
+let bridgeAdapterGeneration = 0;
+
+export function getBridgeAdapterGeneration(): number {
+  return bridgeAdapterGeneration;
+}
 
 export const nativeBridge: NativeBridgeAdapter = {
   get platform() {
@@ -319,8 +349,12 @@ export const nativeBridge: NativeBridgeAdapter = {
 
 export function setNativeBridgeAdapter(adapter: NativeBridgeAdapter): void {
   activeBridge = adapter;
+  bridgeAdapterGeneration++;
+  cachedCapacitorStorage = null;
 }
 
 export function resetNativeBridgeAdapter(): void {
   activeBridge = createDefaultBridge();
+  bridgeAdapterGeneration++;
+  cachedCapacitorStorage = null;
 }

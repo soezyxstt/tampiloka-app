@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   clearAppSession,
   fetchAppWorkspaces,
@@ -17,8 +17,10 @@ import {
   watchNativeOAuthLinks,
 } from "./lib/bridge";
 import { unregisterMobileOrders } from "./lib/order-notifications";
-import { SignedInWorkspace } from "./components/SignedInWorkspace";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { authenticateDeviceOwner, clearBiometricUnlock, lockOptedInSession, markDeviceSessionUnlocked } from "./lib/device";
+
+const SignedInWorkspace = lazy(() => import("./components/SignedInWorkspace").then((m) => ({ default: m.SignedInWorkspace })));
 
 const signInFailed = "Proses masuk gagal. Coba masuk lagi.";
 
@@ -112,8 +114,9 @@ export function App() {
       initialized.current = true;
       const url = window.location.href;
       if (isOAuthCallbackUrl(url, getOAuthRedirectUri())) {
-        window.history.replaceState({}, "", "/");
-        void receiveCallback(url);
+        void receiveCallback(url).finally(() => {
+          window.history.replaceState({}, "", "/");
+        });
       } else if (window.location.pathname === "/auth/start") {
         const failed = new URL(url).searchParams.has("error");
         window.history.replaceState({}, "", "/");
@@ -204,6 +207,15 @@ export function App() {
     }
   }
 
+  const handleLock = useCallback(async () => {
+    if (!await lockOptedInSession()) return false;
+    workspaceScope.current++;
+    workspaceLoad.current?.abort();
+    setCtx(null);
+    setLocked(true);
+    return true;
+  }, []);
+
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
@@ -242,12 +254,23 @@ export function App() {
     );
   }
 
-  return <SignedInWorkspace key={ctx.user.id} context={ctx} error={error} signingOut={signingOut} onSignOut={closeSession} isScopeCurrent={isScopeCurrent} onLock={async () => {
-    if (!await lockOptedInSession()) return false;
-    workspaceScope.current++;
-    workspaceLoad.current?.abort();
-    setCtx(null);
-    setLocked(true);
-    return true;
-  }} />;
+  return (
+    <ErrorBoundary fallbackTitle="Ruang kerja mengalami gangguan.">
+      <Suspense fallback={
+        <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
+          Memuat ruang kerja…
+        </div>
+      }>
+        <SignedInWorkspace
+          key={ctx.user.id}
+          context={ctx}
+          error={error}
+          signingOut={signingOut}
+          onSignOut={closeSession}
+          isScopeCurrent={isScopeCurrent}
+          onLock={handleLock}
+        />
+      </Suspense>
+    </ErrorBoundary>
+  );
 }

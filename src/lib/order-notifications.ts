@@ -50,14 +50,16 @@ function pushTokenRegistration(Push: typeof import("@capacitor/push-notification
   });
 }
 
-export async function registerMobileOrders(
+export function registerMobileOrders(
   scope: NoticeScope, userId: string, prompt: boolean, signal: AbortSignal,
 ): Promise<void> {
-  if (!await canUseMobilePush()) throw new Error("Notifikasi perangkat belum dikonfigurasi.");
-  // A workspace switch may abort the prior HTTP request. Wait for its native listeners to settle.
-  while (registration) await registration.catch(() => undefined);
-  if (signal.aborted) return;
+  // Assign the in-flight guard synchronously before any await so concurrent callers serialize.
+  const previous = registration;
   const operation = async () => {
+    // A workspace switch may abort the prior HTTP request. Wait for its native listeners to settle.
+    if (previous) await previous.catch(() => undefined);
+    if (!await canUseMobilePush()) throw new Error("Notifikasi perangkat belum dikonfigurasi.");
+    if (signal.aborted) return;
     const [{ Capacitor }, { PushNotifications: Push }] = await Promise.all([
       import("@capacitor/core"), import("@capacitor/push-notifications"),
     ]);
@@ -75,10 +77,12 @@ export async function registerMobileOrders(
     const token = await pushTokenRegistration(Push);
     if (signal.aborted) return;
     const installationId = (await nativeBridge.getSecret(installationKey)) ?? crypto.randomUUID();
+    if (signal.aborted) return;
     await nativeBridge.setSecret(installationKey, installationId);
+    if (signal.aborted) return;
 
     async function publishToken(value: string) {
-      if (signal.aborted) return;
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       const response = await identityRequest("/v1/native/devices", {
         method: "POST", signal, headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...scope, installationId, provider: os === "ios" ? "apns" : "fcm", token: value }),
@@ -90,10 +94,16 @@ export async function registerMobileOrders(
     }
 
     await publishToken(token);
+    if (signal.aborted) return;
     await nativeBridge.setSecret(enabledKey, userId);
+    if (signal.aborted) return;
     const received = await Push.addListener("pushNotificationReceived", notice => {
       if (notice.data?.type === "order.accepted") void pulse("order").catch(() => undefined);
     });
+    if (signal.aborted) {
+      await received.remove().catch(() => undefined);
+      return;
+    }
     let previousToken = token;
     try {
       const refreshed = await Push.addListener("registration", ({ value }) => {
@@ -102,6 +112,10 @@ export async function registerMobileOrders(
           .then(() => publishToken(value)).then(() => { previousToken = value; });
         void rotatingToken.catch(() => undefined);
       });
+      if (signal.aborted) {
+        await Promise.allSettled([received.remove(), refreshed.remove()]);
+        return;
+      }
       activeMobileListener = async () => {
         await Promise.allSettled([received.remove(), refreshed.remove()]);
       };
@@ -110,8 +124,11 @@ export async function registerMobileOrders(
       throw error;
     }
   };
-  registration = operation().finally(() => { registration = null; });
-  return registration;
+  const tracked = operation().finally(() => {
+    if (registration === tracked) registration = null;
+  });
+  registration = tracked;
+  return tracked;
 }
 
 export async function unregisterMobileOrders(deregister?: (installationId: string) => Promise<void>): Promise<void> {

@@ -4,6 +4,7 @@ import { enableBiometricUnlock } from "../lib/device";
 import {
   canUseMobilePush, mobilePushEnabled, readDesktopOrders, registerMobileOrders, unregisterMobileOrders, type NoticeScope,
 } from "../lib/order-notifications";
+import { TenantRequestError } from "../lib/tenant-api";
 import { applyAppUpdate, checkForAppUpdate, type PendingUpdate } from "../lib/updates";
 
 export function DevicePanel({ scope, onLock, userId }: {
@@ -54,10 +55,15 @@ export function DevicePanel({ scope, onLock, userId }: {
   useEffect(() => {
     if (platform === "web") return;
     let active = true;
-    void checkForAppUpdate().then(update => {
-      if (active && update) setUpdate(update);
-    }).catch(() => undefined);
-    return () => { active = false; };
+    const timer = window.setTimeout(() => {
+      void checkForAppUpdate().then(update => {
+        if (active && update) setUpdate(update);
+      }).catch(() => undefined);
+    }, 2_000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [platform]);
 
   useEffect(() => {
@@ -65,23 +71,79 @@ export function DevicePanel({ scope, onLock, userId }: {
     const controller = new AbortController();
     let cursor: number | null = null;
     let timer: number | undefined;
+    let consecutiveErrors = 0;
+    let inFlight = false;
+    let stopped = false;
+    const failedNoticeAttempts = new Map<number, number>();
+    const maxNoticeAttempts = 3;
+
+    function scheduleNext(delayMs: number) {
+      if (controller.signal.aborted || stopped || document.hidden) return;
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = window.setTimeout(() => void poll(), delayMs);
+    }
+
     async function poll() {
+      if (controller.signal.aborted || stopped || inFlight || document.hidden) return;
+      inFlight = true;
+      let nextDelay = 15_000;
       try {
         const batch = await readDesktopOrders({ orgId: orgId!, outletId: outletId!, serviceId: serviceId! }, cursor, controller.signal);
         for (const notice of batch.notices) {
           if (controller.signal.aborted) return;
-          await nativeBridge.notify({ title: notice.title, body: notice.body });
-          cursor = notice.cursor;
+          try {
+            await nativeBridge.notify({ title: notice.title, body: notice.body });
+            failedNoticeAttempts.delete(notice.cursor);
+            cursor = notice.cursor;
+          } catch (notifyErr) {
+            const attempts = (failedNoticeAttempts.get(notice.cursor) ?? 0) + 1;
+            if (attempts >= maxNoticeAttempts) {
+              // Skip poison notice after repeated delivery failures so later notices are not blocked.
+              failedNoticeAttempts.delete(notice.cursor);
+              cursor = notice.cursor;
+            } else {
+              failedNoticeAttempts.set(notice.cursor, attempts);
+              throw notifyErr;
+            }
+          }
         }
         cursor = batch.cursor;
-      } catch {
-        if (!controller.signal.aborted) setError("Notifikasi desktop belum dapat disinkronkan.");
+        consecutiveErrors = 0;
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (err instanceof TenantRequestError && (err.status === 401 || err.status === 403)) {
+          stopped = true;
+          setDesktopPush(false);
+          setError("Sesi notifikasi desktop berakhir. Aktifkan kembali setelah masuk ulang.");
+          return;
+        }
+        consecutiveErrors++;
+        const backoff = Math.min(15_000 * 2 ** Math.min(consecutiveErrors, 4), 240_000);
+        const jitter = 0.85 + Math.random() * 0.3;
+        nextDelay = Math.round(backoff * jitter);
+        setError("Notifikasi desktop belum dapat disinkronkan.");
       } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(() => void poll(), 15_000);
+        inFlight = false;
+        scheduleNext(nextDelay);
       }
     }
-    void poll();
+
+    function handleVisibility() {
+      if (document.hidden) {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
+        }
+      } else if (!stopped && !inFlight) {
+        void poll();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    if (!document.hidden) void poll();
     return () => {
+      stopped = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
