@@ -8,13 +8,16 @@ interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   hasError: boolean;
+  isChunkError: boolean;
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false };
+  state: ErrorBoundaryState = { hasError: false, isChunkError: false };
 
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    const isChunkError = /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(message);
+    return { hasError: true, isChunkError };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
@@ -22,7 +25,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleReset = () => {
-    this.setState({ hasError: false });
+    if (this.state.isChunkError && typeof window !== "undefined") {
+      window.location.reload();
+      return;
+    }
+    this.setState({ hasError: false, isChunkError: false });
     this.props.onReset?.();
   };
 

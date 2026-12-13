@@ -68,8 +68,10 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
   const [photo, setPhoto] = useState<{ eventId: string; url: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const rowsRef = useRef<ReportEvent[]>([]);
   const pendingList = useRef<AbortController | null>(null);
   const pendingPhoto = useRef<AbortController | null>(null);
+  rowsRef.current = rows;
 
   const list = useCallback(async (options?: { cursor?: string; background?: boolean }) => {
     const cursorToLoad = options?.cursor;
@@ -97,11 +99,16 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
       }
       if (controller.signal.aborted) return;
       if (background) {
-        setRows(current => {
-          const headIds = new Set(result.events.map((row: ReportEvent) => row.id));
-          return [...result.events, ...current.filter(entry => !headIds.has(entry.id))];
-        });
-        setCursor(current => current ?? result.nextCursor);
+        const headIds = new Set(result.events.map((row: ReportEvent) => row.id));
+        const existing = rowsRef.current;
+        const overlaps = existing.length > 0 && existing.some(entry => headIds.has(entry.id));
+        if (existing.length > 0 && !overlaps) {
+          setRows(result.events);
+          setCursor(result.nextCursor);
+        } else {
+          setRows(current => [...result.events, ...current.filter(entry => !headIds.has(entry.id))]);
+          setCursor(current => current ?? result.nextCursor);
+        }
       } else {
         setRows(current => cursorToLoad
           ? [...current, ...result.events.filter((row: ReportEvent) => !current.some(entry => entry.id === row.id))]

@@ -234,7 +234,11 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (typeof sessionStorage !== "undefined") {
-        sessionStorage.setItem(key, value);
+        try {
+          sessionStorage.setItem(key, value);
+        } catch {
+          // Fall back to in-memory store when sessionStorage is blocked or full.
+        }
       }
       webMemorySecrets.set(key, value);
     },
@@ -260,7 +264,11 @@ function createDefaultBridge(): NativeBridgeAdapter {
       }
 
       if (typeof sessionStorage !== "undefined") {
-        sessionStorage.removeItem(key);
+        try {
+          sessionStorage.removeItem(key);
+        } catch {
+          // Ignore storage removal errors when sessionStorage is unavailable.
+        }
       }
       webMemorySecrets.delete(key);
     },

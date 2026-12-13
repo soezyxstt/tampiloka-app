@@ -10,8 +10,30 @@ import { dismissNativeAuthBrowser, getBridgeAdapterGeneration, nativeBridge } fr
 import { getDeviceLockGeneration, isDeviceSessionLocked } from "./device";
 
 export function composeTimeoutSignal(timeoutMs: number, signal?: AbortSignal | null): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const timeout = typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(timeoutMs)
+    : (() => {
+        const fallback = new AbortController();
+        const timer = setTimeout(() => fallback.abort(new DOMException("The operation timed out.", "TimeoutError")), timeoutMs);
+        if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+          timer.unref();
+        }
+        return fallback.signal;
+      })();
+  if (!signal) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
+  const controller = new AbortController();
+  if (signal.aborted) {
+    controller.abort(signal.reason);
+  } else if (timeout.aborted) {
+    controller.abort(timeout.reason);
+  } else {
+    const onSignalAbort = () => controller.abort(signal.reason);
+    const onTimeoutAbort = () => controller.abort(timeout.reason);
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+    timeout.addEventListener("abort", onTimeoutAbort, { once: true });
+  }
+  return controller.signal;
 }
 
 export type AppWorkspaceEntry = WorkspaceEntry;

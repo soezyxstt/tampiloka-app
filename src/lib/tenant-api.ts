@@ -6,17 +6,22 @@ export class TenantRequestError extends Error {
   }
 }
 
-async function request(url: URL, token: string | null, init: RequestInit): Promise<Response> {
+export type TenantRequestInit = RequestInit & {
+  timeoutMs?: number;
+};
+
+async function request(url: URL, token: string | null, init: TenantRequestInit): Promise<Response> {
   if (!token) throw new TenantRequestError(401);
-  const headers = new Headers(init.headers);
+  const { timeoutMs = 15_000, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers);
   headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch(url, {
-    ...init,
+    ...fetchInit,
     headers,
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
-    signal: composeTimeoutSignal(15_000, init.signal),
+    signal: composeTimeoutSignal(timeoutMs, fetchInit.signal),
   });
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
@@ -27,7 +32,7 @@ async function request(url: URL, token: string | null, init: RequestInit): Promi
   return response;
 }
 
-export async function identityRequest(path: string, init: RequestInit = {}): Promise<Response> {
+export async function identityRequest(path: string, init: TenantRequestInit = {}): Promise<Response> {
   const identity = getIdentityBaseUrl();
   const url = new URL(path, identity);
   if (url.origin !== identity) throw new Error("Identity tujuan tidak valid.");
@@ -38,7 +43,7 @@ export async function attendanceRequest(
   baseUrl: string,
   scope: { outletId: string; serviceId: string },
   query: Record<string, string> = {},
-  init: RequestInit = {},
+  init: TenantRequestInit = {},
 ): Promise<Response> {
   const url = new URL("/api/attendance", baseUrl);
   url.search = new URLSearchParams(query).toString();
@@ -59,7 +64,9 @@ export async function attendanceEvidence(
     throw new Error("Tautan bukti presensi tidak valid untuk outlet ini.");
   }
   const response = await request(url, await getAccessTokenForService(baseUrl), {
-    signal, headers: { "X-Tampiloka-Outlet-Id": scope.outletId, "X-Tampiloka-Service-Id": scope.serviceId },
+    signal,
+    timeoutMs: 60_000,
+    headers: { "X-Tampiloka-Outlet-Id": scope.outletId, "X-Tampiloka-Service-Id": scope.serviceId },
   });
   const image = await response.blob();
   if (!["image/jpeg", "image/png", "image/webp"].includes(image.type) || !image.size || image.size > 5 * 1024 * 1024) {

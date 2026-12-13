@@ -67,7 +67,7 @@ export function printBrowserReceipt(payload: ReceiptPrintRequest): void {
       window.setTimeout(dispose, 250);
     };
 
-    cleanup = window.setTimeout(dispose, 30_000);
+    cleanup = window.setTimeout(dispose, 120_000);
     view.addEventListener("afterprint", dispose, { once: true });
     window.addEventListener("focus", handleFocus, { once: true });
     view.print();

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { attendanceRequest, TenantRequestError } from "../lib/tenant-api";
+import { attendanceRequest, TenantRequestError, type TenantRequestInit } from "../lib/tenant-api";
 
 const CameraDialog = lazy(() => import("./CameraDialog").then((m) => ({ default: m.CameraDialog })));
 
@@ -43,6 +43,9 @@ function attendanceError(error: unknown): string {
       case "INVALID_TRANSITION": return "Status presensi telah berubah. Periksa status terbaru.";
     }
   }
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return "Koneksi terlalu lambat. Periksa jaringan lalu coba lagi.";
+  }
   return error instanceof Error ? error.message : "Presensi belum dapat dikonfirmasi.";
 }
 
@@ -58,7 +61,7 @@ export function AttendancePanel(props: {
   const [pending, setPending] = useState<PendingAttendance | null>(null);
   const action = useRef<AbortController | null>(null);
 
-  const request = useCallback((query: Record<string, string>, init?: RequestInit) =>
+  const request = useCallback((query: Record<string, string>, init?: TenantRequestInit) =>
     attendanceRequest(apiBaseUrl, { outletId, serviceId }, query, init), [apiBaseUrl, outletId, serviceId]);
 
   const load = useCallback(async (signal: AbortSignal) => {
@@ -147,7 +150,7 @@ export function AttendancePanel(props: {
         throw new Error("Lokasi kurang akurat. Cari area terbuka dan ulangi selfie.");
       }
       const uploaded = await request({ resource: "evidence", outletId }, {
-        method: "POST", body: photo, signal: controller.signal, headers: { "Content-Type": "image/jpeg" },
+        method: "POST", body: photo, signal: controller.signal, timeoutMs: 60_000, headers: { "Content-Type": "image/jpeg" },
       });
       const { evidenceKey } = await uploaded.json();
       if (typeof evidenceKey !== "string" || !evidenceKey) throw new Error("Unggahan selfie belum dapat dikonfirmasi.");
