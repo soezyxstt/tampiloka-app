@@ -15,16 +15,19 @@ export function CameraDialog(props: CameraDialogProps) {
   const [error, setError] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const mode = props.mode;
-  const onCode = mode === "qr" ? props.onCode : null;
+  const onCodeRef = useRef<((code: string) => void) | null>(mode === "qr" ? props.onCode : null);
+  onCodeRef.current = mode === "qr" ? props.onCode : null;
 
   useEffect(() => {
     const dialog = dialogRef.current;
     const video = videoRef.current;
     if (!dialog || !video) return;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     let stream: MediaStream | undefined;
     let timer: number | undefined;
     let active = true;
+    let decoding = false;
+    let lastVideoTime = -1;
     function stop() {
       active = false;
       if (timer !== undefined) window.clearInterval(timer);
@@ -50,11 +53,14 @@ export function CameraDialog(props: CameraDialogProps) {
         await video!.play();
         if (!active) return;
         setReady(true);
-        if (!onCode) return;
+        if (mode !== "qr") return;
         const { default: decodeQr } = await import("jsqr");
         if (!active) return;
         timer = window.setInterval(() => {
-          if (video!.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+          if (decoding || video!.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+          if (video!.currentTime === lastVideoTime) return;
+          lastVideoTime = video!.currentTime;
+          decoding = true;
           try {
             const canvas = captureFrame(video!, 720);
             const pixels = canvas.getContext("2d")?.getImageData(0, 0, canvas.width, canvas.height);
@@ -62,11 +68,13 @@ export function CameraDialog(props: CameraDialogProps) {
             const result = decodeQr(pixels.data, pixels.width, pixels.height);
             if (result?.data) {
               stop();
-              onCode(result.data);
+              onCodeRef.current?.(result.data);
             }
           } catch {
             leavePage();
             setError("Gambar kamera tidak dapat dibaca. Buka ulang pemindai.");
+          } finally {
+            decoding = false;
           }
         }, 220);
       } catch {
@@ -85,7 +93,7 @@ export function CameraDialog(props: CameraDialogProps) {
       stop();
       if (dialog.open) dialog.close();
     };
-  }, [mode, onCode]);
+  }, [mode]);
 
   async function takePhoto() {
     if (props.mode !== "selfie" || !ready || capturing || !videoRef.current) return;

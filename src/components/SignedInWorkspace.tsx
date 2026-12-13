@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { LogOut } from "lucide-react";
 import { loadLastActiveSelection, saveLastActiveSelection, type ActiveWorkspaceSelection, type AppWorkspaceContext } from "../lib/auth";
 import { resolveWorkspaceSelection } from "../lib/workspace-selection";
 import { ServiceWorkspaceHost } from "../modules/registry";
-import { FeedbackPanel } from "./FeedbackPanel";
-import { DevicePanel } from "./DevicePanel";
+import { ErrorBoundary } from "./ErrorBoundary";
+
+const FeedbackPanel = lazy(() => import("./FeedbackPanel").then((m) => ({ default: m.FeedbackPanel })));
+const DevicePanel = lazy(() => import("./DevicePanel").then((m) => ({ default: m.DevicePanel })));
 
 export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLock, isScopeCurrent }: {
   context: AppWorkspaceContext;
@@ -16,10 +18,16 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
 }) {
   const userId = context.user.id;
   const [selection, setSelection] = useState<ActiveWorkspaceSelection | null>(() => loadLastActiveSelection(userId));
-  const { businesses, workspace, services, service, outlet } = resolveWorkspaceSelection(context, selection);
+  const { businesses, workspace, services, service, outlet } = useMemo(
+    () => resolveWorkspaceSelection(context, selection),
+    [context, selection],
+  );
   const orgId = workspace?.organization.id;
   const hasWorkspaceChoices = businesses.length > 1 || services.length > 1 || (service?.outlets.length ?? 0) > 1;
-  const scope = orgId && service && outlet ? { orgId, outletId: outlet.id, serviceId: service.id } : null;
+  const scope = useMemo(
+    () => (orgId && service && outlet ? { orgId, outletId: outlet.id, serviceId: service.id } : null),
+    [orgId, service, outlet],
+  );
 
   function select(next: ActiveWorkspaceSelection) {
     setSelection(next);
@@ -81,8 +89,18 @@ export function SignedInWorkspace({ context, error, signingOut, onSignOut, onLoc
             : service && !outlet ? "Pilih outlet untuk membuka ruang kerja."
             : workspace ? "Belum ada layanan dan outlet aktif untuk akun ini." : "Akun ini belum memiliki ruang kerja."}
         </p>}
-        <DevicePanel scope={scope} onLock={onLock} userId={context.user.id} />
-        {orgId && <FeedbackPanel key={orgId} organizationId={orgId} />}
+        <ErrorBoundary fallbackTitle="Panel perangkat mengalami gangguan.">
+          <Suspense fallback={null}>
+            <DevicePanel scope={scope} onLock={onLock} userId={context.user.id} />
+          </Suspense>
+        </ErrorBoundary>
+        {orgId && (
+          <ErrorBoundary fallbackTitle="Panel masukan mengalami gangguan.">
+            <Suspense fallback={null}>
+              <FeedbackPanel key={orgId} organizationId={orgId} />
+            </Suspense>
+          </ErrorBoundary>
+        )}
       </main>
     </div>
   );

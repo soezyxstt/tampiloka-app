@@ -54,11 +54,22 @@ export function printBrowserReceipt(payload: ReceiptPrintRequest): void {
     append(total, "th", "Total").setAttribute("scope", "row");
     append(total, "td", rupiah.format(payload.totalIdr));
 
-    cleanup = window.setTimeout(() => frame.remove(), 120_000);
-    view.addEventListener("afterprint", () => {
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
       window.clearTimeout(cleanup);
+      window.removeEventListener("focus", handleFocus);
+      view.removeEventListener("afterprint", dispose);
       frame.remove();
-    }, { once: true });
+    };
+    const handleFocus = () => {
+      window.setTimeout(dispose, 250);
+    };
+
+    cleanup = window.setTimeout(dispose, 30_000);
+    view.addEventListener("afterprint", dispose, { once: true });
+    window.addEventListener("focus", handleFocus, { once: true });
     view.print();
   } catch (error) {
     window.clearTimeout(cleanup);

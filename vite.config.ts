@@ -18,6 +18,32 @@ export default defineConfig(({ command, mode }) => {
   return {
     define: { __APP_VERSION__: JSON.stringify(version) },
     plugins: [react(), tailwindcss()],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes("node_modules")) return;
+            if (
+              id.includes("/node_modules/react/") ||
+              id.includes("/node_modules/react-dom/") ||
+              id.includes("/node_modules/scheduler/")
+            ) {
+              return "react-vendor";
+            }
+            if (id.includes("/node_modules/lucide-react/")) {
+              return "lucide-vendor";
+            }
+            if (
+              id.includes("/node_modules/@capacitor/") ||
+              id.includes("/node_modules/capacitor-") ||
+              id.includes("/node_modules/@aparajita/capacitor-")
+            ) {
+              return "capacitor-vendor";
+            }
+          },
+        },
+      },
+    },
     clearScreen: false,
     server: {
       port: 5175,

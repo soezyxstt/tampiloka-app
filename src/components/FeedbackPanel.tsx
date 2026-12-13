@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { deviceDetails } from "../lib/device";
 import { detectAppPlatform } from "../lib/bridge";
 import { identityRequest } from "../lib/tenant-api";
@@ -23,11 +23,19 @@ export function FeedbackPanel({ organizationId }: { organizationId: string }) {
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const submitController = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    submitController.current?.abort();
+  }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!message.trim() || sending) return;
     const form = event.currentTarget;
+    submitController.current?.abort();
+    const controller = new AbortController();
+    submitController.current = controller;
     setError(null);
     setResult(null);
     setSending(true);
@@ -36,9 +44,11 @@ export function FeedbackPanel({ organizationId }: { organizationId: string }) {
         deviceDetails().catch(() => ({ appVersion: __APP_VERSION__ })),
         file ? screenshotData(file) : undefined,
       ]);
+      if (controller.signal.aborted) return;
       const platform = detectAppPlatform();
       const response = await identityRequest(`/v1/organizations/${encodeURIComponent(organizationId)}/feedback`, {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           source: platform === "capacitor" ? "mobile" : platform === "tauri" ? "desktop" : "web",
@@ -46,6 +56,7 @@ export function FeedbackPanel({ organizationId }: { organizationId: string }) {
         }),
       });
       const { id } = await response.json();
+      if (controller.signal.aborted) return;
       if (response.status !== 201 || typeof id !== "string" || !id) {
         throw new Error("Penerimaan masukan belum dapat dikonfirmasi.");
       }
@@ -54,9 +65,12 @@ export function FeedbackPanel({ organizationId }: { organizationId: string }) {
       setFile(null);
       form.reset();
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Masukan belum dapat dikirim.");
+      if (!controller.signal.aborted) {
+        setError(error instanceof Error ? error.message : "Masukan belum dapat dikirim.");
+      }
     } finally {
-      setSending(false);
+      if (submitController.current === controller) submitController.current = null;
+      if (!controller.signal.aborted) setSending(false);
     }
   }
 

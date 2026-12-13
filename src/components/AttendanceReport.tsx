@@ -71,15 +71,20 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
   const pendingList = useRef<AbortController | null>(null);
   const pendingPhoto = useRef<AbortController | null>(null);
 
-  const list = useCallback(async (cursorToLoad?: string) => {
+  const list = useCallback(async (options?: { cursor?: string; background?: boolean }) => {
+    const cursorToLoad = options?.cursor;
+    const background = options?.background === true;
+    if (background && (pendingList.current || pendingPhoto.current)) return;
     pendingList.current?.abort();
     const controller = new AbortController();
     pendingList.current = controller;
-    setLoading(true);
-    setError(null);
-    if (!cursorToLoad) {
-      pendingPhoto.current?.abort();
-      setPhoto(null);
+    if (!background) {
+      setLoading(true);
+      setError(null);
+      if (!cursorToLoad) {
+        pendingPhoto.current?.abort();
+        setPhoto(null);
+      }
     }
     try {
       const response = await attendanceRequest(apiBaseUrl, { outletId, serviceId }, {
@@ -91,10 +96,18 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
         throw new Error("Format rekap presensi tidak valid.");
       }
       if (controller.signal.aborted) return;
-      setRows(current => cursorToLoad
-        ? [...current, ...result.events.filter((row: ReportEvent) => !current.some(entry => entry.id === row.id))]
-        : result.events);
-      setCursor(result.nextCursor);
+      if (background) {
+        setRows(current => {
+          const headIds = new Set(result.events.map((row: ReportEvent) => row.id));
+          return [...result.events, ...current.filter(entry => !headIds.has(entry.id))];
+        });
+        setCursor(current => current ?? result.nextCursor);
+      } else {
+        setRows(current => cursorToLoad
+          ? [...current, ...result.events.filter((row: ReportEvent) => !current.some(entry => entry.id === row.id))]
+          : result.events);
+        setCursor(result.nextCursor);
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       setError(error instanceof TenantRequestError && error.status === 403
@@ -106,13 +119,16 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
         setPhoto(null);
       }
     } finally {
-      if (!controller.signal.aborted) setLoading(false);
+      if (pendingList.current === controller) pendingList.current = null;
+      if (!controller.signal.aborted && !background) setLoading(false);
     }
   }, [apiBaseUrl, outletId, serviceId]);
 
   useEffect(() => {
     void list();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void list(); }, 60_000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void list({ background: true });
+    }, 60_000);
     return () => {
       window.clearInterval(timer);
       pendingList.current?.abort();
@@ -137,6 +153,8 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
       if (!controller.signal.aborted) setPhoto({ eventId: row.id, url: URL.createObjectURL(blob) });
     } catch {
       if (!controller.signal.aborted) setError("Foto belum dapat dibuka. Muat ulang rekap untuk mendapat tautan baru.");
+    } finally {
+      if (pendingPhoto.current === controller) pendingPhoto.current = null;
     }
   }
 
@@ -169,7 +187,7 @@ function AttendanceRows({ apiBaseUrl, outletId, serviceId, timezone }: {
         ))}
       </ul>
       {cursor && <button type="button" disabled={loading} className="rounded-lg border border-zinc-200 px-3 py-1.5"
-        onClick={() => void list(cursor)}>Muat hasil lebih lama</button>}
+        onClick={() => void list({ cursor })}>Muat hasil lebih lama</button>}
     </div>
   );
 }

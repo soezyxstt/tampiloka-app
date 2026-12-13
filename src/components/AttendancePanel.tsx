@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { attendanceRequest, TenantRequestError } from "../lib/tenant-api";
-import { CameraDialog } from "./CameraDialog";
+
+const CameraDialog = lazy(() => import("./CameraDialog").then((m) => ({ default: m.CameraDialog })));
 
 type AttendanceEvent = { id: string; kind: "IN" | "OUT"; occurredAt: string };
 type AttendanceStatus = {
@@ -62,15 +63,20 @@ export function AttendancePanel(props: {
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const capability = await request({ resource: "capabilities", tenantSlug, outletSlug }, { signal });
-      const access = await capability.json();
+      const [capabilityResult, statusResult] = await Promise.allSettled([
+        request({ resource: "capabilities", tenantSlug, outletSlug }, { signal }).then(r => r.json()),
+        request({ resource: "status", outletId }, { signal }).then(r => r.json() as Promise<AttendanceStatus>),
+      ]);
+      if (signal.aborted) return;
+      if (capabilityResult.status === "rejected") throw capabilityResult.reason;
+      const access = capabilityResult.value;
       if (access.employee !== true || access.capabilities?.capture !== true || access.outletId !== outletId) {
         setMessage("Presensi selfie belum tersedia untuk akun ini di outlet ini.");
         setStatus(null);
         return;
       }
-      const response = await request({ resource: "status", outletId }, { signal });
-      const latest = await response.json() as AttendanceStatus;
+      if (statusResult.status === "rejected") throw statusResult.reason;
+      const latest = statusResult.value;
       if (!latest.capabilities?.capture || !Number.isFinite(latest.policy?.maxAccuracyMeters) ||
           (latest.current !== null && !validEvent(latest.current))) {
         throw new Error("Status presensi tidak dapat dikonfirmasi.");
@@ -191,7 +197,11 @@ export function AttendancePanel(props: {
         <button type="button" className="rounded-lg border px-3 py-2" onClick={() => void resume(false)}>Coba lagi</button>
         <button type="button" className="rounded-lg border px-3 py-2" onClick={() => void resume(true)}>Periksa dan batalkan jika belum tercatat</button>
       </div>}
-      {cameraOpen && <CameraDialog mode="selfie" onClose={() => setCameraOpen(false)} onPhoto={photo => void capture(photo)} />}
+      {cameraOpen && (
+        <Suspense fallback={null}>
+          <CameraDialog mode="selfie" onClose={() => setCameraOpen(false)} onPhoto={photo => void capture(photo)} />
+        </Suspense>
+      )}
     </section>
   );
 }

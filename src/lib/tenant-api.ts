@@ -1,4 +1,4 @@
-import { getAccessTokenForService, getIdentityBaseUrl, getValidAccessToken } from "./auth";
+import { composeTimeoutSignal, getAccessTokenForService, getIdentityBaseUrl, getValidAccessToken } from "./auth";
 
 export class TenantRequestError extends Error {
   constructor(readonly status: number, readonly code?: string) {
@@ -11,7 +11,12 @@ async function request(url: URL, token: string | null, init: RequestInit): Promi
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch(url, {
-    ...init, headers, credentials: "omit", redirect: "error", cache: "no-store",
+    ...init,
+    headers,
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    signal: composeTimeoutSignal(15_000, init.signal),
   });
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);

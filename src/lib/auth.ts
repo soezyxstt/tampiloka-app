@@ -6,8 +6,13 @@ import {
   generateOAuthState,
 } from "@tampiloka/auth-sdk";
 import type { WorkspaceContext, WorkspaceEntry } from "@tampiloka/contracts";
-import { dismissNativeAuthBrowser, nativeBridge } from "./bridge";
+import { dismissNativeAuthBrowser, getBridgeAdapterGeneration, nativeBridge } from "./bridge";
 import { getDeviceLockGeneration, isDeviceSessionLocked } from "./device";
+
+export function composeTimeoutSignal(timeoutMs: number, signal?: AbortSignal | null): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 export type AppWorkspaceEntry = WorkspaceEntry;
 export type AppWorkspaceContext = WorkspaceContext;
@@ -256,7 +261,11 @@ export async function handleOAuthCallbackUrl(
     code,
     redirectUri,
     codeVerifier: verifier,
-    fetchImpl: (input, init) => fetchFn(input, { ...init, credentials: "omit" }),
+    fetchImpl: (input, init) => fetchFn(input, {
+      ...init,
+      credentials: "omit",
+      signal: composeTimeoutSignal(15_000, init?.signal),
+    }),
   });
 
   if (!json.access_token) {
@@ -270,8 +279,18 @@ export async function handleOAuthCallbackUrl(
   };
   await changeStoredSession(async () => {
     requireCurrentSession(generation);
-    sessionGeneration++;
+    const nextGeneration = ++sessionGeneration;
     await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(bundle));
+    if (isCurrentSession(nextGeneration) && !isDeviceSessionLocked()) {
+      cachedTokenBundle = {
+        generation: nextGeneration,
+        lockGeneration: getDeviceLockGeneration(),
+        bridgeGeneration: getBridgeAdapterGeneration(),
+        bundle,
+      };
+    } else {
+      cachedTokenBundle = null;
+    }
   });
   requireCurrentSession(generation + 1);
   return bundle;
@@ -302,6 +321,12 @@ export class LocalSessionRemovalError extends Error {
 let sessionGeneration = 0;
 let storedSessionMutation = Promise.resolve();
 let refreshInFlight: { generation: number; result: Promise<StoredTokenBundle | null> } | null = null;
+let cachedTokenBundle: {
+  generation: number;
+  lockGeneration: number;
+  bridgeGeneration: number;
+  bundle: StoredTokenBundle;
+} | null = null;
 let signOutInFlight: Promise<void> | null = null;
 let pendingLocalRevocation: StoredTokenBundle | null = null;
 let localRemovalFailed = false;
@@ -330,6 +355,19 @@ export async function getValidAccessToken(options?: TokenRequestOptions): Promis
   const allowed = captureAppSession();
   if (!allowed()) return null;
   const generation = sessionGeneration;
+  const lockGeneration = getDeviceLockGeneration();
+  const bridgeGeneration = getBridgeAdapterGeneration();
+  if (
+    cachedTokenBundle &&
+    cachedTokenBundle.generation === generation &&
+    cachedTokenBundle.lockGeneration === lockGeneration &&
+    cachedTokenBundle.bridgeGeneration === bridgeGeneration
+  ) {
+    if (cachedTokenBundle.bundle.expiresAtMs - 60_000 > Date.now()) {
+      return cachedTokenBundle.bundle.accessToken;
+    }
+    cachedTokenBundle = null;
+  }
   if (refreshInFlight?.generation !== generation) {
     const refresh = { generation, result: resolveTokenBundle(generation, options) };
     refreshInFlight = refresh;
@@ -350,9 +388,23 @@ export async function getValidAccessToken(options?: TokenRequestOptions): Promis
 
 async function resolveTokenBundle(generation: number, options?: TokenRequestOptions): Promise<StoredTokenBundle | null> {
   const bundle = await changeStoredSession(async () => isCurrentSession(generation) ? readTokenBundle() : null);
-  if (!bundle || !isCurrentSession(generation)) return null;
-  if (bundle.expiresAtMs - 60_000 > Date.now()) return bundle;
+  if (!bundle || !isCurrentSession(generation)) {
+    cachedTokenBundle = null;
+    return null;
+  }
+  if (bundle.expiresAtMs - 60_000 > Date.now()) {
+    if (!isDeviceSessionLocked()) {
+      cachedTokenBundle = {
+        generation,
+        lockGeneration: getDeviceLockGeneration(),
+        bridgeGeneration: getBridgeAdapterGeneration(),
+        bundle,
+      };
+    }
+    return bundle;
+  }
   if (bundle.refreshToken) return refreshAccessToken(bundle.refreshToken, generation, options);
+  cachedTokenBundle = null;
   await changeStoredSession(async () => {
     if (isCurrentSession(generation)) await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
   });
@@ -384,6 +436,7 @@ async function refreshAccessToken(
   });
 
   if (res.status === 400 || res.status === 401 || res.status === 403) {
+    cachedTokenBundle = null;
     await changeStoredSession(async () => {
       if (isCurrentSession(generation)) await nativeBridge.removeSecret(TOKEN_BUNDLE_KEY);
     });
@@ -403,7 +456,17 @@ async function refreshAccessToken(
     expiresAtMs: Date.now() + (json.expires_in ?? 900) * 1000,
   };
   await changeStoredSession(async () => {
-    if (isCurrentSession(generation)) await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(rotated));
+    if (isCurrentSession(generation)) {
+      await nativeBridge.setSecret(TOKEN_BUNDLE_KEY, JSON.stringify(rotated));
+      if (!isDeviceSessionLocked()) {
+        cachedTokenBundle = {
+          generation,
+          lockGeneration: getDeviceLockGeneration(),
+          bridgeGeneration: getBridgeAdapterGeneration(),
+          bundle: rotated,
+        };
+      }
+    }
   });
   return rotated;
 }
@@ -428,7 +491,7 @@ export async function fetchAppWorkspaces(signal?: AbortSignal): Promise<AppWorks
   const res = await fetch(`${getIdentityBaseUrl()}/v1/me/workspaces`, {
     headers: { authorization: `Bearer ${token}` },
     credentials: "omit",
-    signal,
+    signal: composeTimeoutSignal(15_000, signal),
   });
   if (res.status === 401) return null;
   if (!res.ok) throw new Error(`Gagal memuat workspace (${res.status})`);
@@ -444,6 +507,7 @@ export function clearAppSession(options?: SignOutOptions): Promise<void> {
   if (!signOutInFlight) {
     const refresh = refreshInFlight?.generation === sessionGeneration ? refreshInFlight.result : undefined;
     sessionGeneration++;
+    cachedTokenBundle = null;
     signOutInFlight = closeAppSession(options, refresh).finally(() => { signOutInFlight = null; });
   }
   return signOutInFlight;
@@ -455,6 +519,7 @@ async function closeAppSession(options?: SignOutOptions, refresh?: Promise<Store
   let bundle: StoredTokenBundle | null = null;
   try {
     await changeStoredSession(async () => {
+      cachedTokenBundle = null;
       bundle = pendingLocalRevocation ?? rotated ?? await readTokenBundle();
       // Android may update memory before reporting a failed disk commit.
       pendingLocalRevocation = bundle;
